@@ -206,6 +206,7 @@ export function buildLenderMemo(
 
   const filteredFlags = analytics.redFlags.filter((flag) => {
     if (flag.area === 'gst' || flag.area === 'compliance') return access.scopes.includes('gst');
+    if (flag.area === 'cash') return access.scopes.includes('aa') || access.scopes.includes('gst');
     if (flag.area === 'documents') return false;
     return true;
   });

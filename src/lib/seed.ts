@@ -11,6 +11,7 @@ import {
 } from '../data/insurance';
 import { buildHypothecationClauseText, buildPolicyFromPlan } from '../lib/insurance';
 import { buildBankCertificate, buildDefaultStatutoryChecklist, generateSimulatedUdin } from '../lib/ca';
+import { createDefaultCashBridgeState } from '../lib/cashBridge';
 import type {
   AppState,
   AssetLiabilityItem,
@@ -21,6 +22,9 @@ import type {
   CaBankCertificate,
   CaBankCertificateType,
   CaCertification,
+  CashBridgeFile,
+  CashBridgeState,
+  CashComplianceEntry,
   CersaiState,
   ClarificationRequest,
   ConsentExpiryOption,
@@ -716,6 +720,48 @@ function withStatutoryProgress(
   });
 }
 
+async function seedCashBridgeState(
+  now: Date,
+  options: {
+    buckets: CashBridgeState['buckets'];
+    caAttested: boolean;
+    caAttestedDaysAgo?: number;
+    entries: Array<Omit<CashComplianceEntry, 'id' | 'createdAt'>>;
+    file?: { name: string; size: number; mimeType: string; content: string; daysAgo: number };
+  },
+): Promise<CashBridgeState> {
+  const base = createDefaultCashBridgeState();
+  let cashBookFile: CashBridgeFile | undefined;
+  if (options.file) {
+    cashBookFile = {
+      name: options.file.name,
+      size: options.file.size,
+      mimeType: options.file.mimeType,
+      sha256: await sha256Hex(options.file.content),
+      uploadedAt: daysAgo(now, options.file.daysAgo).toISOString(),
+    };
+  }
+  return {
+    ...base,
+    buckets: options.buckets,
+    lenderHaircutPct: 25,
+    caAttested: options.caAttested,
+    caAttestedAt:
+      options.caAttested && options.caAttestedDaysAgo !== undefined
+        ? daysAgo(now, options.caAttestedDaysAgo).toISOString()
+        : undefined,
+    caAttestedBy: options.caAttested ? 'CA Rohan Deshmukh' : undefined,
+    cashBookFile,
+    entries: options.entries.map((entry, index) => ({
+      ...entry,
+      id: `cash_${randomHex(4)}_${index}`,
+      createdAt: daysAgo(now, 2 + index).toISOString(),
+    })),
+    updatedAt: daysAgo(now, 4).toISOString(),
+    updatedBy: options.caAttested ? 'CA Rohan Deshmukh' : 'SME Owner',
+  };
+}
+
 function seedCersai(now: Date, options: { chargeConsent: boolean; updatedBy: string }): CersaiState {
   return {
     steps: {
@@ -1374,6 +1420,49 @@ async function buildApexProfile(now: Date): Promise<Profile> {
     linkedAt: daysAgo(now, 30).toISOString(),
   }));
 
+  const dateDaysAgo = (days: number) =>
+    new Date(now.getFullYear(), now.getMonth(), now.getDate() - days).toISOString().slice(0, 10);
+  const apexCashBridge = await seedCashBridgeState(now, {
+    buckets: {
+      cashBookSales: 4,
+      creditSales: 1,
+      unlinkedBank: 0.6,
+      contraOffsets: 0.4,
+    },
+    caAttested: true,
+    caAttestedDaysAgo: 5,
+    entries: [
+      {
+        type: 'cash_receipt',
+        date: dateDaysAgo(6),
+        party: 'Bhosari counter cash sales',
+        amountRupees: 125000,
+        note: 'Counter cash receipts from walk-in customers',
+      },
+      {
+        type: 'cash_expense',
+        date: dateDaysAgo(4),
+        party: 'Local labour & petty transport',
+        amountRupees: 8500,
+        note: 'Daily cash labour and local cartage',
+      },
+      {
+        type: 'cash_loan_deposit_accepted',
+        date: dateDaysAgo(9),
+        party: 'Promoter current account',
+        amountRupees: 15000,
+        note: 'Short-term cash advance from proprietor',
+      },
+    ],
+    file: {
+      name: 'Cash-Book-Ledger_FY2025-26_Apex.csv',
+      size: 48_210,
+      mimeType: 'text/csv',
+      content:
+        'date,particulars,receipt_rs,payment_rs,cash_in_hand_rs\n2026-04-01,Opening cash balance,0,0,185000\n2026-04-08,Counter cash sales,125000,0,310000\n2026-04-10,Local labour and cartage,0,8500,301500\n2026-04-15,Promoter advance,15000,0,316500\n',
+      daysAgo: 6,
+    },
+  });
   const baseProfile: Profile = {
     id: 'apex',
     name: 'Apex Precision Traders',
@@ -1410,6 +1499,7 @@ async function buildApexProfile(now: Date): Promise<Profile> {
     stockStatement,
     insurance: apexInsurance.insurance,
     contactActivity: apexContactActivity,
+    cashBridge: apexCashBridge,
     caBankCertificates: [],
     clarifications: [],
     statutoryChecklist: withStatutoryProgress('Proprietorship', { tax_audit_3cd: true }, now),
@@ -1815,6 +1905,47 @@ async function buildMetroProfile(now: Date): Promise<Profile> {
     linkedAt: daysAgo(now, 12).toISOString(),
   }));
 
+  const metroDateDaysAgo = (days: number) =>
+    new Date(now.getFullYear(), now.getMonth(), now.getDate() - days).toISOString().slice(0, 10);
+  const metroCashBridge = await seedCashBridgeState(now, {
+    buckets: {
+      cashBookSales: 5,
+      creditSales: 1.25,
+      unlinkedBank: 1.75,
+      contraOffsets: 0.5,
+    },
+    caAttested: false,
+    entries: [
+      {
+        type: 'cash_receipt',
+        date: metroDateDaysAgo(2),
+        party: 'Okhla walk-in cold storage customer',
+        amountRupees: 250000,
+        note: 'Single cash receipt for cold storage rental — exceeds ₹2,00,000',
+      },
+      {
+        type: 'cash_expense',
+        date: metroDateDaysAgo(3),
+        party: 'Local loading labour & diesel cash',
+        amountRupees: 18000,
+        note: 'Daily cash expense — above ₹10,000 limit',
+      },
+      {
+        type: 'cash_loan_deposit_accepted',
+        date: metroDateDaysAgo(5),
+        party: 'Director / promoter current account',
+        amountRupees: 50000,
+        note: 'Cash advance received from director — exceeds ₹20,000',
+      },
+      {
+        type: 'cash_receipt',
+        date: metroDateDaysAgo(7),
+        party: 'Counter cash collections — retail',
+        amountRupees: 85000,
+        note: 'Within per-day cash receipt limit',
+      },
+    ],
+  });
   const baseProfile: Profile = {
     id: 'metro',
     name: 'Metro Logistics & Cold Chain',
@@ -1850,6 +1981,7 @@ async function buildMetroProfile(now: Date): Promise<Profile> {
     stockStatement,
     insurance: metroInsurance.insurance,
     contactActivity: metroContactActivity,
+    cashBridge: metroCashBridge,
     caBankCertificates: [],
     clarifications: metroClarifications,
     statutoryChecklist: withStatutoryProgress('Private Limited', { tax_audit_3cd: true }, now),
@@ -1894,6 +2026,8 @@ function isPersistedProfile(value: unknown): value is Profile {
   if (!Array.isArray(profile.assetLiability)) return false;
   if (!profile.insurance || typeof profile.insurance !== 'object') return false;
   if (!Array.isArray(profile.contactActivity)) return false;
+  if (!profile.cashBridge || typeof profile.cashBridge !== 'object' || !profile.cashBridge.buckets) return false;
+  if (!Array.isArray(profile.cashBridge.entries)) return false;
   if (!Array.isArray(profile.caBankCertificates)) return false;
   if (!Array.isArray(profile.clarifications)) return false;
   if (!Array.isArray(profile.statutoryChecklist)) return false;

@@ -73,6 +73,10 @@ const ACTION_TONES: Record<AuditAction, BadgeTone> = {
   sanction_decision_recorded: 'emerald',
   cersai_readiness_updated: 'sky',
   registry_rejected: 'red',
+  cash_bridge_attested: 'emerald',
+  cash_book_uploaded: 'sky',
+  cash_entry_logged: 'amber',
+  cash_entry_removed: 'slate',
 };
 
 function actionLabel(action: string): string {

@@ -1,5 +1,6 @@
 import { OFFLINE_COLLATERAL_CATEGORIES } from '../data/catalog';
 import type { LenderOffer, Profile, ProfileAnalytics, RedFlag, ScoreComponent } from '../types';
+import { evaluateCashBridge, summarizeCashCompliance } from './cashBridge';
 import { evaluateInsurance, getInsuranceSummary } from './insurance';
 import { computeStockDP } from './stock';
 import {
@@ -51,7 +52,7 @@ export function detectIntent(question: string): AnalystIntent {
     return 'flags';
   }
   if (
-    /(variance|mismatch|reconcil|dscr|current ratio|debt.to.equity|debt equity|ratio|mab|monthly average|cheque|bounce|discipline|cashflow|cash flow|bank credit)/.test(
+    /(variance|mismatch|reconcil|dscr|current ratio|debt.to.equity|debt equity|ratio|mab|monthly average|cheque|bounce|discipline|cashflow|cash flow|bank credit|cash book|non-bank|bridge|cash compliance|269st|269ss|269t|40a)/.test(
       q,
     )
   ) {
@@ -188,8 +189,14 @@ function summaryAnswer(ctx: AnalystContext): string {
   const insuranceLine = insurance.policy
     ? `${insuranceSummary.label} — ${insurance.policy.insurerName} ${insurance.policy.coverType} policy ${insurance.policy.policyNumber}, sum insured ${formatLakhs(insurance.policy.sumInsuredLakhs)} vs live stock ${formatLakhs(insurance.stockValueLakhs)}, Loss Payee in favour of ${insurance.requirement.hypothecationBankName} (clause ${insurance.clauseStatus.replace('_', ' ')}).`
     : `${insuranceSummary.label} — bank requires ${insurance.requirement.coverType} with Loss Payee clause in favour of ${insurance.requirement.hypothecationBankName}.`;
+  const cashBridge = evaluateCashBridge(profile);
+  const bridgeLine = `Raw GST–bank gap ${formatLakhs(cashBridge.rawGapLakhs)} (${formatPct(cashBridge.rawGapPct)}) − explained non-bank bridge ${formatLakhs(cashBridge.explainedBridgeLakhs)} = residual unexplained ${formatLakhs(cashBridge.residualUnexplainedLakhs)} (${formatPct(cashBridge.residualUnexplainedPct)}). Cash Book ${cashBridge.caAttested ? `CA-attested; cash accepted at ${100 - cashBridge.lenderHaircutPct}% weight (${cashBridge.lenderHaircutPct}% lender haircut)` : 'not CA-attested (0% weight)'}. ${
+    cashBridge.compliance.flags.length > 0
+      ? `Cash compliance flags: ${summarizeCashCompliance(cashBridge.compliance)}.`
+      : 'Cash compliance: no Sec 186 / 36(4) / 185 / 188 breaches.'
+  }`;
   lines.push(
-    `**Next compliance deadline:** ${nextLine}. Net GST payable for ${taxSummary.periodLabel} is ${formatLakhs(taxSummary.netPayable)}.\n\n**Insurance & Bank Clause:** ${insuranceLine}\n\n**Consent status:** ${activeConsents} active consent grant${activeConsents === 1 ? '' : 's'} currently allow lender access.`,
+    `**Next compliance deadline:** ${nextLine}. Net GST payable for ${taxSummary.periodLabel} is ${formatLakhs(taxSummary.netPayable)}.\n\n**Insurance & Bank Clause:** ${insuranceLine}\n\n**Cash & Non-Bank Bridge:** ${bridgeLine}\n\n**Consent status:** ${activeConsents} active consent grant${activeConsents === 1 ? '' : 's'} currently allow lender access.`,
   );
   lines.push(
     `**Recommended next move:** ${
@@ -318,11 +325,12 @@ function reconAnswer(ctx: AnalystContext): string {
   const fin = profile.financials;
   const lines: string[] = [];
   lines.push(`### Reconciliation & ratio deep-dive`);
+  const cashBridge = evaluateCashBridge(profile);
   lines.push(
-    `**1. Bank credits vs GSTR-3B turnover**\nBank credits of ${formatLakhs(metrics.annualBankCredits)} against GSTR-3B turnover of ${formatLakhs(metrics.gstTurnover)} → variance of **${formatPct(metrics.gstBankVariancePct)}** (gap ${formatLakhs(Math.abs(metrics.gstBankGap))}). This is ${metrics.gstBankVarianceFlag ? '**above the 12% threshold** — a red flag for GST-based turnover underwriting' : 'within the 12% tolerance used by most lenders'}.${
-      metrics.gstBankVarianceFlag
-        ? ' Typical causes are loan disbursements, inter-account transfers, capital introduced, cash sales not billed, or unreported turnover. Reconcile each receipt head and file DRC-03 / amend the return if turnover was under-reported.'
-        : ' Keep a reconciliation working paper ready so the lender can trace non-GST credits.'
+    `**1. Bank credits vs GSTR-3B turnover**\nBank credits of ${formatLakhs(metrics.annualBankCredits)} against GSTR-3B turnover of ${formatLakhs(metrics.gstTurnover)} → raw gap ${formatLakhs(metrics.rawGstBankGapLakhs)} (${formatPct(metrics.rawGstBankVariancePct)}). Cash & Non-Bank Bridge explains ${formatLakhs(cashBridge.explainedBridgeLakhs)} (${formatPct(cashBridge.bridgeCoveragePct)} coverage): Cash Book ${formatLakhs(cashBridge.buckets.cashBookSales)}, Credit Sales/Debtors ${formatLakhs(cashBridge.buckets.creditSales)}, Unlinked Bank/UPI ${formatLakhs(cashBridge.buckets.unlinkedBank)}, Contra/Offsets ${formatLakhs(cashBridge.buckets.contraOffsets)}. Residual unexplained variance is **${formatPct(cashBridge.residualUnexplainedPct)}** (${formatLakhs(cashBridge.residualUnexplainedLakhs)}), which is ${cashBridge.trueMismatchFlag ? '**above the 12% true-mismatch threshold** — a red flag for GST-based turnover underwriting' : 'within the 12% true-mismatch tolerance'}. Cash Book attestation: ${cashBridge.caAttested ? `CA-attested by ${cashBridge.caAttestedBy ?? profile.ca.name}; accepted at ${100 - cashBridge.lenderHaircutPct}% weight (${cashBridge.lenderHaircutPct}% lender haircut)` : 'not CA-attested (0% underwriting weight)'}.${
+      cashBridge.compliance.flags.length > 0
+        ? ` Statutory cash compliance breach: ${summarizeCashCompliance(cashBridge.compliance)}.`
+        : ' No Sec 186 / 36(4) / 185 / 188 cash compliance breaches logged.'
     }`,
   );
   lines.push(
@@ -504,6 +512,7 @@ export function buildAnalystSnapshot(ctx: AnalystContext): Record<string, unknow
   const stockDP = computeStockDP(profile.stockStatement, now);
   const insurance = evaluateInsurance(profile, now);
   const insuranceSummary = getInsuranceSummary(insurance);
+  const cashBridge = evaluateCashBridge(profile);
   const assetLiabilityTotals = {
     totalAssetsLakhs: Math.round(profile.assetLiability.filter((item) => item.type === 'asset').reduce((total, item) => total + item.value, 0) * 100) / 100,
     totalLiabilitiesLakhs: Math.round(profile.assetLiability.filter((item) => item.type === 'liability').reduce((total, item) => total + item.value, 0) * 100) / 100,
@@ -690,6 +699,58 @@ export function buildAnalystSnapshot(ctx: AnalystContext): Record<string, unknow
       recommendedCoverType: insurance.recommendedCoverType,
       missingAddons: insurance.missingAddons,
       requirementAligned: insurance.requirementAligned,
+    },
+    cashNonBankBridge: {
+      gstTurnoverLakhs: cashBridge.gstTurnoverLakhs,
+      bookRevenueLakhs: cashBridge.bookRevenueLakhs,
+      annualBankCreditsLakhs: cashBridge.annualBankCreditsLakhs,
+      rawGapLakhs: cashBridge.rawGapLakhs,
+      rawGapPct: cashBridge.rawGapPct,
+      buckets: {
+        cashBookSalesLakhs: cashBridge.buckets.cashBookSales,
+        creditSalesLakhs: cashBridge.buckets.creditSales,
+        unlinkedBankLakhs: cashBridge.buckets.unlinkedBank,
+        contraOffsetsLakhs: cashBridge.buckets.contraOffsets,
+      },
+      explainedBridgeLakhs: cashBridge.explainedBridgeLakhs,
+      residualUnexplainedLakhs: cashBridge.residualUnexplainedLakhs,
+      residualUnexplainedPct: cashBridge.residualUnexplainedPct,
+      bridgeCoveragePct: cashBridge.bridgeCoveragePct,
+      trueMismatchFlag: cashBridge.trueMismatchFlag,
+      caAttestedCashBook: cashBridge.caAttested,
+      caAttestedAt: cashBridge.caAttestedAt ?? null,
+      caAttestedBy: cashBridge.caAttestedBy ?? null,
+      lenderHaircutPct: cashBridge.lenderHaircutPct,
+      acceptedCashTurnoverLakhs: cashBridge.acceptedCashTurnoverLakhs,
+      unacceptedCashTurnoverLakhs: cashBridge.unacceptedCashTurnoverLakhs,
+      effectiveBankCreditsLakhs: cashBridge.effectiveBankCreditsLakhs,
+      underwritingTurnoverLakhs: cashBridge.conservativeTurnoverLakhs,
+      underwritingVariancePct: cashBridge.underwritingVariancePct,
+      cashBookFile: cashBridge.cashBookFile
+        ? {
+            name: cashBridge.cashBookFile.name,
+            size: cashBridge.cashBookFile.size,
+            mimeType: cashBridge.cashBookFile.mimeType,
+            sha256: cashBridge.cashBookFile.sha256,
+            uploadedAt: cashBridge.cashBookFile.uploadedAt,
+          }
+        : null,
+      cashComplianceStatus: cashBridge.compliance.status,
+      cashComplianceSummary: summarizeCashCompliance(cashBridge.compliance),
+      cashCompliancePenaltyExposureRupees: cashBridge.compliance.penaltyExposureRupees,
+      cashComplianceFlags: cashBridge.compliance.flags.map((flag) => ({
+        rule: flag.rule,
+        section: flag.section,
+        legacySection: flag.legacySection,
+        consequence: flag.consequence,
+        title: flag.title,
+        entryType: flag.entryType,
+        date: flag.date,
+        party: flag.party,
+        amountRupees: flag.amountRupees,
+        thresholdRupees: flag.thresholdRupees,
+        detail: flag.detail,
+      })),
     },
   };
 }

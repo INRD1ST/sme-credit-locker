@@ -416,7 +416,7 @@ export function CreditAnalyzerPage() {
               <div>
                 <p className="text-[13px] font-extrabold text-navy-950">No material red flags detected</p>
                 <p className="mt-1 text-[12px] leading-relaxed text-slate-600">
-                  GST reconciliation, DSCR, liquidity, leverage, conduct, documentation and filing compliance all pass the underwriting gates. Keep them in range: bank credits within 12% of GSTR-3B, DSCR above 1.50×, zero bounces, and filings paid on time.
+                  GST reconciliation (residual variance within 12% after the non-bank bridge), statutory cash compliance, DSCR, liquidity, leverage, conduct, documentation and filing compliance all pass the underwriting gates. Keep them in range: reconcile any residual GST–bank gap, keep DSCR above 1.50×, zero bounces, and filings paid on time.
                 </p>
               </div>
             </div>
@@ -766,7 +766,11 @@ export function CreditAnalyzerPage() {
                 ['Eligible exposure', formatLakhs(exposure.total)],
                 ['Bank credits (12M)', formatLakhs(metrics.annualBankCredits)],
                 ['GSTR-3B turnover', formatLakhs(metrics.gstTurnover)],
-                ['GST–bank variance', `${formatPct(metrics.gstBankVariancePct)}${metrics.gstBankVarianceFlag ? ' · above 12%' : ' · within 12%'}`],
+                ['Raw GST–bank gap', `${formatLakhs(metrics.rawGstBankGapLakhs)} (${formatPct(metrics.rawGstBankVariancePct)})`],
+                ['Explained non-bank bridge', formatLakhs(metrics.explainedBridgeLakhs)],
+                ['Residual unexplained variance', `${formatPct(metrics.residualUnexplainedPct)}${metrics.gstBankVarianceFlag ? ' · true mismatch' : ' · reconciled'}`],
+                ['Cash Book attestation', metrics.caAttestedCashBook ? `CA-attested · ${formatNumberIN(100 - metrics.lenderHaircutPct, 0)}% weight` : 'Not attested · 0% weight'],
+                ['Cash compliance', metrics.cashComplianceFlagCount > 0 ? `${metrics.cashComplianceFlagCount} breach(es) · ₹${formatNumberIN(metrics.cashCompliancePenaltyExposureRupees, 0)}` : 'Clear'],
                 ['DSCR', metrics.dscr >= 90 ? 'Nil debt' : `${formatRatioPlain(metrics.dscr)}`],
                 ['Current ratio', metrics.currentRatio >= 90 ? 'Nil CL' : `${formatRatioPlain(metrics.currentRatio)}`],
                 ['Debt-to-equity', metrics.debtToEquity >= 90 ? 'Negative NW' : `${formatRatioPlain(metrics.debtToEquity)}`],

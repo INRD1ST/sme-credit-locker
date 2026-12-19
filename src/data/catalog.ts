@@ -6,7 +6,7 @@ import type {
   ProfileId,
 } from '../types';
 
-export const STATE_VERSION = 4;
+export const STATE_VERSION = 5;
 export const STORAGE_KEY = 'sme_credit_locker_state_v1';
 export const SETTINGS_KEY = 'sme_credit_locker_settings_v1';
 export const SESSION_KEY = 'sme_credit_locker_session_key_v1';

@@ -3,6 +3,7 @@ import { COVER_TYPE_LABELS } from '../data/insurance';
 import type { Profile, ProfileAnalytics } from '../types';
 import { sha256Hex } from './crypto';
 import { BRAND_MARK_SVG, downloadJson, downloadText, printHtmlDocument, wrapPrintDocument } from './files';
+import { evaluateCashBridge, summarizeCashCompliance } from './cashBridge';
 import { evaluateInsurance, getInsuranceSummary } from './insurance';
 import { computeStockDP } from './stock';
 import {
@@ -29,6 +30,7 @@ export interface CreditPack {
   assetLiability: Record<string, unknown>;
   stockStatement: Record<string, unknown>;
   insurance: Record<string, unknown>;
+  cashBridge: Record<string, unknown>;
   caCertification: Record<string, unknown> | null;
   documents: Array<Record<string, unknown>>;
   bankAccounts: Array<Record<string, unknown>>;
@@ -58,6 +60,7 @@ export async function buildCreditPack(
   const stockDP = computeStockDP(profile.stockStatement, now);
   const insuranceEvaluation = evaluateInsurance(profile, now);
   const insuranceSummary = getInsuranceSummary(insuranceEvaluation);
+  const cashBridge = evaluateCashBridge(profile);
   const totalAssets = Math.round(
     profile.assetLiability.filter((item) => item.type === 'asset').reduce((total, item) => total + item.value, 0) * 100,
   ) / 100;
@@ -123,6 +126,37 @@ export async function buildCreditPack(
       missingAddons: insuranceEvaluation.missingAddons,
       requirementAligned: insuranceEvaluation.requirementAligned,
       summary: insuranceSummary,
+    },
+    cashBridge: {
+      buckets: { ...cashBridge.buckets },
+      gstTurnoverLakhs: cashBridge.gstTurnoverLakhs,
+      bookRevenueLakhs: cashBridge.bookRevenueLakhs,
+      annualBankCreditsLakhs: cashBridge.annualBankCreditsLakhs,
+      rawGapLakhs: cashBridge.rawGapLakhs,
+      rawGapPct: cashBridge.rawGapPct,
+      explainedBridgeLakhs: cashBridge.explainedBridgeLakhs,
+      residualUnexplainedLakhs: cashBridge.residualUnexplainedLakhs,
+      residualUnexplainedPct: cashBridge.residualUnexplainedPct,
+      bridgeCoveragePct: cashBridge.bridgeCoveragePct,
+      trueMismatchFlag: cashBridge.trueMismatchFlag,
+      caAttested: cashBridge.caAttested,
+      caAttestedAt: cashBridge.caAttestedAt ?? null,
+      caAttestedBy: cashBridge.caAttestedBy ?? null,
+      lenderHaircutPct: cashBridge.lenderHaircutPct,
+      acceptedCashTurnoverLakhs: cashBridge.acceptedCashTurnoverLakhs,
+      unacceptedCashTurnoverLakhs: cashBridge.unacceptedCashTurnoverLakhs,
+      effectiveBankCreditsLakhs: cashBridge.effectiveBankCreditsLakhs,
+      underwritingTurnoverLakhs: cashBridge.conservativeTurnoverLakhs,
+      underwritingVariancePct: cashBridge.underwritingVariancePct,
+      cashBookFile: cashBridge.cashBookFile ? { ...cashBridge.cashBookFile } : null,
+      compliance: {
+        status: cashBridge.compliance.status,
+        totalFlaggedRupees: cashBridge.compliance.totalFlaggedRupees,
+        penaltyExposureRupees: cashBridge.compliance.penaltyExposureRupees,
+        countsByRule: { ...cashBridge.compliance.countsByRule },
+        summary: summarizeCashCompliance(cashBridge.compliance),
+        flags: cashBridge.compliance.flags.map((flag) => ({ ...flag })),
+      },
     },
     caCertification: profile.caCertification ? { ...profile.caCertification } : null,
     documents: profile.docs.map((doc) => ({
@@ -220,6 +254,7 @@ export function buildCreditPackBodyHtml(
   const offlineDocs = profile.docs.filter((doc) => OFFLINE_COLLATERAL_CATEGORIES.includes(doc.category));
   const insuranceEval = evaluateInsurance(profile, now);
   const insuranceSummary = getInsuranceSummary(insuranceEval);
+  const cashBridge = evaluateCashBridge(profile);
   const insurancePolicy = insuranceEval.policy;
   const insuranceRequirement = insuranceEval.requirement;
   const clausePill =
@@ -264,7 +299,11 @@ export function buildCreditPackBodyHtml(
     ['GSTR-3B turnover (12M)', formatLakhs(metrics.gstTurnover)],
     ['GSTR-1 turnover (12M)', formatLakhs(metrics.gstr1Turnover)],
     ['Balance sheet revenue (12M)', formatLakhs(metrics.balanceSheetRevenue)],
-    ['GST vs bank credit variance', `${formatPct(metrics.gstBankVariancePct)} ${metrics.gstBankVarianceFlag ? '(FLAG > 12%)' : '(within 12%)'}`],
+    ['Raw GST vs bank credit gap', `${formatLakhs(metrics.rawGstBankGapLakhs)} (${formatPct(metrics.rawGstBankVariancePct)})`],
+    ['Explained non-bank bridge', formatLakhs(metrics.explainedBridgeLakhs)],
+    ['Residual unexplained GST–bank variance', `${formatPct(metrics.residualUnexplainedPct)} ${metrics.gstBankVarianceFlag ? '(TRUE MISMATCH > 12%)' : '(reconciled within 12%)'}`],
+    ['Cash Book attestation & lender haircut', metrics.caAttestedCashBook ? `CA-attested · ${formatNumberIN(100 - metrics.lenderHaircutPct, 0)}% weight (${formatNumberIN(metrics.lenderHaircutPct, 0)}% haircut)` : 'Not CA-attested · 0% weight'],
+    ['Cash compliance breaches', metrics.cashComplianceFlagCount > 0 ? `${metrics.cashComplianceFlagCount} flagged · ₹${formatNumberIN(metrics.cashCompliancePenaltyExposureRupees, 0)} exposure` : 'Clear'],
     ['GSTR-1 vs GSTR-3B variance', `${formatPct(metrics.gstr1Vs3bPct)} ${metrics.gstr1MismatchFlag ? '(FLAG > 5%)' : '(within 5%)'}`],
     ['EBITDA / EBITDA margin', `${formatLakhs(metrics.ebitda)} / ${formatPct(metrics.ebitdaMarginPct)}`],
     ['Monthly Average Balance (MAB)', formatLakhs(profile.financials.mab)],
@@ -462,7 +501,38 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section keep">
-        <h2>5. Insurance, Bank Hypothecation Clause &amp; sum-insured vs live stock</h2>
+        <h2>5. Cash &amp; Non-Bank Reconciliation Bridge and statutory cash compliance</h2>
+        <div class="eq">
+          <div class="item"><div class="lbl">Raw GST vs Bank Gap</div><div class="val">${formatLakhs(cashBridge.rawGapLakhs)}</div><div class="muted">${formatPct(cashBridge.rawGapPct)} · bank ${formatLakhs(cashBridge.annualBankCreditsLakhs)} vs GSTR-3B ${formatLakhs(cashBridge.gstTurnoverLakhs)}</div></div>
+          <div class="item"><div class="lbl">Explained Non-Bank Bridge</div><div class="val">${formatLakhs(cashBridge.explainedBridgeLakhs)}</div><div class="muted">${formatPct(cashBridge.bridgeCoveragePct)} of raw gap explained</div></div>
+          <div class="item"><div class="lbl">Residual Unexplained Variance</div><div class="val">${formatLakhs(cashBridge.residualUnexplainedLakhs)}</div><div class="muted">${formatPct(cashBridge.residualUnexplainedPct)} · ${cashBridge.trueMismatchFlag ? 'TRUE MISMATCH > 12%' : 'within 12% threshold'}</div></div>
+          <div class="item net"><div class="lbl">Underwriting Turnover</div><div class="val">${formatLakhs(cashBridge.conservativeTurnoverLakhs)}</div><div style="color:#b9c9dd;font-size:10px;">AA bank credits 100%${cashBridge.caAttested ? ` + CA-attested cash at ${formatNumberIN(100 - cashBridge.lenderHaircutPct, 0)}% weight` : ' · cash book not CA-attested (0% weight)'}</div></div>
+        </div>
+        <div class="grid">
+          <div class="kv"><div class="k">Bridge buckets (₹ Lakhs)</div><div class="v">Cash Book Sales ${formatLakhs(cashBridge.buckets.cashBookSales)} · Credit Sales / Debtors ${formatLakhs(cashBridge.buckets.creditSales)} · Unlinked Bank / UPI / Gateway ${formatLakhs(cashBridge.buckets.unlinkedBank)} · Contra / Party Offsets ${formatLakhs(cashBridge.buckets.contraOffsets)}</div></div>
+          <div class="kv"><div class="k">Cash Book attestation</div><div class="v">${cashBridge.caAttested ? `<span class="pill pill-green">CA-Attested</span> by ${escapeHtml(cashBridge.caAttestedBy ?? profile.ca.name)}${cashBridge.caAttestedAt ? ` on ${escapeHtml(formatDate(cashBridge.caAttestedAt))}` : ''}` : '<span class="pill pill-amber">Not CA-attested</span> — 0% underwriting weight'}</div></div>
+          <div class="kv"><div class="k">Lender haircut / weight on Cash Book turnover</div><div class="v">${formatNumberIN(cashBridge.lenderHaircutPct, 0)}% haircut · accepted cash ${formatLakhs(cashBridge.acceptedCashTurnoverLakhs)} · excluded cash ${formatLakhs(cashBridge.unacceptedCashTurnoverLakhs)} · underwriting variance ${formatPct(cashBridge.underwritingVariancePct)}</div></div>
+          <div class="kv"><div class="k">Cash Book / Ledger evidence</div><div class="v">${cashBridge.cashBookFile ? `${escapeHtml(cashBridge.cashBookFile.name)} · ${escapeHtml(formatDate(cashBridge.cashBookFile.uploadedAt))} · SHA-256 <span class="hash">${escapeHtml(cashBridge.cashBookFile.sha256)}</span>` : 'No Cash Book / Ledger file uploaded'}</div></div>
+          <div class="kv"><div class="k">Statutory cash compliance status</div><div class="v">${cashBridge.compliance.flags.length > 0 ? `<span class="pill pill-red">${cashBridge.compliance.flags.length} breach(es)</span> · ₹${formatNumberIN(cashBridge.compliance.penaltyExposureRupees, 0)} penalty / disallowance exposure` : '<span class="pill pill-green">Clear</span> No Sec 186 / 36(4) / 185 / 188 breaches logged'}</div></div>
+        </div>
+        <table>
+          <thead><tr><th style="width:78px;">Status</th><th>Statutory cash compliance flag (Income-tax Act, 2025 — FY 2026-27)</th></tr></thead>
+          <tbody>${
+            cashBridge.compliance.flags.length > 0
+              ? cashBridge.compliance.flags
+                  .map(
+                    (flag) =>
+                      `<tr><td><span class="pill pill-red">${escapeHtml(flag.consequence)}</span></td><td><strong>${escapeHtml(flag.title)}</strong><br/><span class="muted">${escapeHtml(flag.detail)}</span><br/><strong>Section:</strong> ${escapeHtml(flag.section)} · ${escapeHtml(flag.legacySection)}</td></tr>`,
+                  )
+                  .join('')
+              : `<tr><td><span class="pill pill-green">Clear</span></td><td>No Sec 186 (old 269ST), Sec 36(4)/36(6) (old 40A(3)) or Sec 185/188 (old 269SS/269T) cash compliance breaches logged.</td></tr>`
+          }</tbody>
+        </table>
+        <p class="muted" style="margin-top:8px;">AA linked bank credits are taken at 100% underwriting weight. Cash Book turnover is accepted only when CA-attested, at (100 − lender haircut)% weight. Residual unexplained variance is used to flag true GST–bank mismatches instead of penalising genuine cash / credit businesses. Statutory cash alerts are indicative and must be confirmed with the CA.</p>
+      </div>
+
+      <div class="section keep">
+        <h2>6. Insurance, Bank Hypothecation Clause &amp; sum-insured vs live stock</h2>
         <div class="eq">
           <div class="item"><div class="lbl">Bank-insisted cover</div><div class="val">${escapeHtml(insuranceRequirement.coverType)}</div><div class="muted">${escapeHtml(COVER_TYPE_LABELS[insuranceRequirement.coverType])}</div></div>
           <div class="item"><div class="lbl">Loss Payee / hypothecation bank</div><div class="val" style="font-size:13px;">${escapeHtml(insuranceRequirement.hypothecationBankName)}</div><div class="muted">Required add-ons: ${escapeHtml(insuranceRequirement.addons.length > 0 ? insuranceRequirement.addons.join(', ') : 'None')}</div></div>
@@ -499,7 +569,7 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section keep">
-        <h2>6. ITR JSON, offline collateral, A&amp;L net worth &amp; CA UDIN</h2>
+        <h2>7. ITR JSON, offline collateral, A&amp;L net worth &amp; CA UDIN</h2>
         <div class="grid">
           <div class="kv"><div class="k">ITR JSON — assessment year / form</div><div class="v">${profile.itrJson ? `${escapeHtml(profile.itrJson.assessmentYear)} · ${escapeHtml(profile.itrJson.form)}` : 'Not parsed'}</div></div>
           <div class="kv"><div class="k">ITR — gross turnover / net profit / tax paid</div><div class="v">${profile.itrJson ? `${formatLakhs(profile.itrJson.grossTurnover)} / ${formatLakhs(profile.itrJson.netProfit)} / ${formatLakhs(profile.itrJson.taxPaid)}` : '—'}</div></div>
@@ -520,7 +590,7 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section">
-        <h2>7. Loan Rejection Shield — red flags &amp; fixes</h2>
+        <h2>8. Loan Rejection Shield — red flags &amp; fixes</h2>
         <table>
           <thead><tr><th style="width:78px;">Severity</th><th>Finding and recommended fix</th></tr></thead>
           <tbody>${flagsHtml}</tbody>
@@ -528,7 +598,7 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section keep">
-        <h2>8. Matched bank &amp; NBFC offers (indicative)</h2>
+        <h2>9. Matched bank &amp; NBFC offers (indicative)</h2>
         <table>
           <thead><tr><th>Lender / product</th><th class="num">Max limit</th><th class="num">Rate band</th><th class="num">Est. approval</th></tr></thead>
           <tbody>${offersHtml}</tbody>
@@ -536,7 +606,7 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section keep">
-        <h2>9. Tax &amp; compliance snapshot</h2>
+        <h2>10. Tax &amp; compliance snapshot</h2>
         <div class="grid">
           <div class="kv"><div class="k">GST period</div><div class="v">${escapeHtml(taxSummary.periodLabel)}</div></div>
           <div class="kv"><div class="k">Taxable turnover (GSTR-3B)</div><div class="v">${formatLakhs(taxSummary.taxableTurnover)}</div></div>
@@ -560,7 +630,7 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section">
-        <h2>10. Document vault &amp; SHA-256 verification</h2>
+        <h2>11. Document vault &amp; SHA-256 verification</h2>
         <table>
           <thead><tr><th>Document</th><th>Status</th><th style="width:34%;">SHA-256 fingerprint</th></tr></thead>
           <tbody>${docsHtml}</tbody>
@@ -568,7 +638,7 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section">
-        <h2>11. Consent grants &amp; access tokens</h2>
+        <h2>12. Consent grants &amp; access tokens</h2>
         <table>
           <thead><tr><th>Lender / scopes</th><th>Status</th><th>Expiry</th><th style="width:34%;">Access token (SHA-256)</th></tr></thead>
           <tbody>${consentsHtml}</tbody>
@@ -576,7 +646,7 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section">
-        <h2>12. Recent audit trail (append-only)</h2>
+        <h2>13. Recent audit trail (append-only)</h2>
         <table>
           <thead><tr><th>Timestamp / actor</th><th>Event</th><th>Token</th></tr></thead>
           <tbody>${auditHtml}</tbody>

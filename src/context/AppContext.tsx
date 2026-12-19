@@ -28,6 +28,11 @@ import { ROLE_HOME_PAGE, isPageAllowed } from '../data/roles';
 import { getLenderAccess } from '../lib/access';
 import { buildBankCertificate, generateSimulatedUdin, getBankCertificateDefinition } from '../lib/ca';
 import { buildBlankBusinessProfile, type BlankBusinessInput } from '../lib/blankProfile';
+import {
+  MAX_LENDER_HAIRCUT_PCT,
+  MIN_LENDER_HAIRCUT_PCT,
+  evaluateCashCompliance,
+} from '../lib/cashBridge';
 import { buildPolicyFromPlan } from '../lib/insurance';
 import { getRejectionOption } from '../lib/registry';
 import { createPaymentReceipt, type CaBrief, type PaymentReceipt } from '../lib/compliance';
@@ -58,6 +63,10 @@ import type {
   CaBankCertificate,
   CaBankCertificateType,
   CaCertification,
+  CashBridgeBuckets,
+  CashBridgeFile,
+  CashComplianceEntry,
+  CashEntryType,
   CersaiStepId,
   ClarificationCategory,
   ClarificationRequest,
@@ -136,6 +145,19 @@ export interface RoleLoginInput {
   otp?: string;
 }
 
+export interface CashBridgeUpdateInput {
+  buckets?: Partial<CashBridgeBuckets>;
+  lenderHaircutPct?: number;
+}
+
+export interface CashEntryInput {
+  type: CashEntryType;
+  date: string;
+  party: string;
+  amountRupees: number;
+  note?: string;
+}
+
 interface AppContextValue {
   state: AppState;
   profile: Profile;
@@ -186,6 +208,11 @@ interface AppContextValue {
   saveUploadedInsurancePolicy: (policy: InsurancePolicy, doc: VaultDocument) => Promise<void>;
   toggleInsurancePlanPublished: (planId: string, published: boolean) => void;
   sendContactMessage: (input: ContactMessageInput) => Promise<ContactActivity>;
+  updateCashBridge: (profileId: ProfileId, patch: CashBridgeUpdateInput) => void;
+  attestCashBridge: (profileId: ProfileId, attested: boolean) => Promise<void>;
+  saveCashBookFile: (profileId: ProfileId, file: CashBridgeFile) => Promise<void>;
+  addCashComplianceEntry: (profileId: ProfileId, input: CashEntryInput) => Promise<CashComplianceEntry>;
+  removeCashComplianceEntry: (profileId: ProfileId, entryId: string) => Promise<void>;
   raiseClarification: (profileId: ProfileId, input: RaiseClarificationInput) => Promise<ClarificationRequest>;
   resolveClarification: (profileId: ProfileId, clarificationId: string) => Promise<void>;
   certifyFinancials: (profileId: ProfileId) => Promise<CaCertification>;
@@ -1093,6 +1120,188 @@ function LoadedAppProvider({ initial, children }: { initial: BootPayload; childr
       toast('Stock statement saved — Drawing Power updated in the BRE pack and Credit Pack.', 'success');
     },
     [state.activeProfileId, updateProfile, appendAudit, toast],
+  );
+
+  const updateCashBridge = useCallback(
+    (profileId: ProfileId, patch: CashBridgeUpdateInput) => {
+      updateProfile(profileId, (current) => {
+        const bridge = current.cashBridge;
+        const nextBuckets: CashBridgeBuckets = { ...bridge.buckets };
+        if (patch.buckets) {
+          (Object.keys(patch.buckets) as Array<keyof CashBridgeBuckets>).forEach((key) => {
+            const value = Number(patch.buckets?.[key]);
+            if (Number.isFinite(value)) {
+              nextBuckets[key] = value > 0 ? round2(value) : 0;
+            }
+          });
+        }
+        let lenderHaircutPct = bridge.lenderHaircutPct;
+        if (patch.lenderHaircutPct !== undefined) {
+          const value = Number(patch.lenderHaircutPct);
+          if (Number.isFinite(value)) {
+            lenderHaircutPct = Math.min(
+              MAX_LENDER_HAIRCUT_PCT,
+              Math.max(MIN_LENDER_HAIRCUT_PCT, round2(value)),
+            );
+          }
+        }
+        const updatedAt = new Date().toISOString();
+        const updatedBy =
+          role === 'lender'
+            ? `${getLender(state.activeLenderId).name} · BRE underwriting`
+            : role === 'ca'
+              ? current.ca.name
+              : 'SME Owner';
+        return {
+          ...current,
+          cashBridge: {
+            ...bridge,
+            buckets: nextBuckets,
+            lenderHaircutPct,
+            updatedAt,
+            updatedBy,
+          },
+        };
+      });
+    },
+    [role, state.activeLenderId, updateProfile],
+  );
+
+  const attestCashBridge = useCallback(
+    async (profileId: ProfileId, attested: boolean) => {
+      const target = state.profiles[profileId];
+      if (!target) return;
+      const nowDate = new Date();
+      const haircut = target.cashBridge.lenderHaircutPct;
+      updateProfile(profileId, (current) => ({
+        ...current,
+        cashBridge: {
+          ...current.cashBridge,
+          caAttested: attested,
+          caAttestedAt: attested ? nowDate.toISOString() : undefined,
+          caAttestedBy: attested ? target.ca.name : undefined,
+          updatedAt: nowDate.toISOString(),
+          updatedBy: target.ca.name,
+        },
+      }));
+      await appendAudit(profileId, {
+        actor: 'CA',
+        action: 'cash_bridge_attested',
+        detail: attested
+          ? `${target.ca.name} verified & attested the Cash Book for ${target.legalName} — cash book turnover ${formatLakhs(target.cashBridge.buckets.cashBookSales)} is now eligible for underwriting at ${100 - haircut}% weight (${haircut}% lender haircut).`
+          : `${target.ca.name} withdrew Cash Book attestation for ${target.legalName} — cash book turnover is excluded from underwriting (0% weight) until re-attested.`,
+      });
+      toast(
+        attested
+          ? `Cash Book verified & attested — ${formatLakhs(target.cashBridge.buckets.cashBookSales)} cash turnover now accepted at ${100 - haircut}% weight.`
+          : 'Cash Book attestation withdrawn — cash turnover excluded from underwriting.',
+        attested ? 'success' : 'info',
+      );
+    },
+    [state.profiles, updateProfile, appendAudit, toast],
+  );
+
+  const saveCashBookFile = useCallback(
+    async (profileId: ProfileId, file: CashBridgeFile) => {
+      const target = state.profiles[profileId];
+      if (!target) return;
+      const nowDate = new Date();
+      updateProfile(profileId, (current) => ({
+        ...current,
+        cashBridge: {
+          ...current.cashBridge,
+          cashBookFile: file,
+          updatedAt: nowDate.toISOString(),
+          updatedBy: 'SME Owner',
+        },
+      }));
+      await appendAudit(profileId, {
+        actor: 'SME Owner',
+        action: 'cash_book_uploaded',
+        detail: `Uploaded Cash Book / Ledger "${file.name}" (${file.mimeType || 'file'}) — client-side SHA-256 ${file.sha256.slice(0, 16)}… verified.`,
+        token: file.sha256,
+      });
+      toast(`Cash Book / Ledger uploaded — SHA-256 ${file.sha256.slice(0, 12)}… verified locally.`, 'success');
+    },
+    [state.profiles, updateProfile, appendAudit, toast],
+  );
+
+  const addCashComplianceEntry = useCallback(
+    async (profileId: ProfileId, input: CashEntryInput): Promise<CashComplianceEntry> => {
+      const target = state.profiles[profileId];
+      if (!target) throw new Error('Business profile not found.');
+      const party = input.party.trim();
+      const amount = round2(Number(input.amountRupees));
+      if (!party) throw new Error('Enter the party name or cash entry description.');
+      if (!Number.isFinite(amount) || amount <= 0) throw new Error('Enter a valid cash amount in ₹.');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date)) throw new Error('Enter a valid entry date.');
+      const entry: CashComplianceEntry = {
+        id: makeId('cash'),
+        type: input.type,
+        date: input.date,
+        party,
+        amountRupees: amount,
+        note: input.note?.trim() || undefined,
+        createdAt: new Date().toISOString(),
+      };
+      const combinedEntries = [entry, ...target.cashBridge.entries];
+      const evaluation = evaluateCashCompliance(combinedEntries);
+      const entryFlagged = evaluation.flags.some((flag) => flag.entryId === entry.id);
+      updateProfile(profileId, (current) => ({
+        ...current,
+        cashBridge: {
+          ...current.cashBridge,
+          entries: [entry, ...current.cashBridge.entries],
+          updatedAt: entry.createdAt,
+          updatedBy: 'SME Owner',
+        },
+      }));
+      const token = await sha256Hex(
+        stableStringify({ profileId, entry, nonce: randomHex(8) }),
+      );
+      await appendAudit(profileId, {
+        actor: 'SME Owner',
+        action: 'cash_entry_logged',
+        detail: `Logged cash entry — ${input.type.replace(/_/g, ' ')} · ${party} · ₹${amount.toLocaleString('en-IN')} on ${entry.date}. ${
+          entryFlagged
+            ? 'Cash compliance checker flagged a statutory limit breach.'
+            : 'Within statutory cash limits.'
+        }`,
+        token,
+      });
+      toast(
+        entryFlagged
+          ? 'Cash entry logged — statutory cash limit breach flagged.'
+          : 'Cash entry logged — within statutory cash limits.',
+        entryFlagged ? 'warning' : 'success',
+      );
+      return entry;
+    },
+    [state.profiles, updateProfile, appendAudit, toast],
+  );
+
+  const removeCashComplianceEntry = useCallback(
+    async (profileId: ProfileId, entryId: string) => {
+      const target = state.profiles[profileId];
+      const entry = target?.cashBridge.entries.find((item) => item.id === entryId);
+      if (!target || !entry) return;
+      updateProfile(profileId, (current) => ({
+        ...current,
+        cashBridge: {
+          ...current.cashBridge,
+          entries: current.cashBridge.entries.filter((item) => item.id !== entryId),
+          updatedAt: new Date().toISOString(),
+          updatedBy: 'SME Owner',
+        },
+      }));
+      await appendAudit(profileId, {
+        actor: 'SME Owner',
+        action: 'cash_entry_removed',
+        detail: `Removed cash entry — ${entry.type.replace(/_/g, ' ')} · ${entry.party} · ₹${entry.amountRupees.toLocaleString('en-IN')} on ${entry.date}.`,
+      });
+      toast('Cash entry removed — compliance check recalculated.', 'info');
+    },
+    [state.profiles, updateProfile, appendAudit, toast],
   );
 
   const updateInsuranceRequirement = useCallback(
@@ -2031,6 +2240,11 @@ function LoadedAppProvider({ initial, children }: { initial: BootPayload; childr
     saveUploadedInsurancePolicy,
     toggleInsurancePlanPublished,
     sendContactMessage,
+    updateCashBridge,
+    attestCashBridge,
+    saveCashBookFile,
+    addCashComplianceEntry,
+    removeCashComplianceEntry,
     raiseClarification,
     resolveClarification,
     certifyFinancials,

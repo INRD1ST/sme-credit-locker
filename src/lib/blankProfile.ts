@@ -1,6 +1,7 @@
 import { CA_EMAIL, CA_PHONE } from '../data/catalog';
 import type { Financials, Profile, ProfileId } from '../types';
 import { buildDefaultStatutoryChecklist } from './ca';
+import { createDefaultCashBridgeState } from './cashBridge';
 import { defaultCersaiState } from './registry';
 
 export interface BlankBusinessInput {
@@ -113,6 +114,7 @@ export function buildBlankBusinessProfile(input: BlankBusinessInput): Profile {
       },
     },
     contactActivity: [],
+    cashBridge: createDefaultCashBridgeState(),
     caBankCertificates: [],
     clarifications: [],
     statutoryChecklist: buildDefaultStatutoryChecklist(input.entityType),

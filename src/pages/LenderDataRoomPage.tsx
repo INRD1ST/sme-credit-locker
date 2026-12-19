@@ -91,13 +91,13 @@ export function LenderDataRoomPage() {
           tone: m.disciplineScore === 100 ? ('emerald' as const) : m.disciplineScore >= 70 ? ('amber' as const) : ('red' as const),
         },
         {
-          label: 'GST vs Bank Variance',
+          label: 'Residual GST vs Bank Variance',
           value: hasGst && m.gstBankVariancePct !== undefined ? formatPct(m.gstBankVariancePct) : '—',
           subtext:
             hasGst && m.gstBankVariancePct !== undefined
               ? m.gstBankVariancePct > 12
-                ? 'Above 12% threshold · red flag'
-                : 'Within 12% threshold'
+                ? 'Residual unexplained above 12% · true mismatch'
+                : 'Residual within 12% · bridge-reconciled'
               : 'GST scope not shared by SME',
           tone:
             hasGst && m.gstBankVariancePct !== undefined

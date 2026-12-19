@@ -28,6 +28,13 @@ import {
 } from '../data/insurance';
 import { buildBrePack, isTenLakhPlusEligible } from '../lib/bre';
 import { BANK_CERTIFICATE_DEFINITIONS } from '../lib/ca';
+import {
+  CASH_BRIDGE_BUCKET_DEFINITIONS,
+  MAX_LENDER_HAIRCUT_PCT,
+  MIN_LENDER_HAIRCUT_PCT,
+  RESIDUAL_MISMATCH_THRESHOLD_PCT,
+  evaluateCashBridge,
+} from '../lib/cashBridge';
 import { evaluateInsurance, getInsuranceSummary } from '../lib/insurance';
 import { CERSAI_STEPS, computeCersaiReadiness } from '../lib/registry';
 import type {
@@ -113,6 +120,7 @@ export function BrePackPage() {
     now,
     navigate,
     updateInsuranceRequirement,
+    updateCashBridge,
     recordBreDecision,
     updateCersaiReadiness,
     toast,
@@ -130,6 +138,7 @@ export function BrePackPage() {
   );
   const showRecommendation = pack.scopes.includes('stock') || pack.scopes.includes('collateral');
   const cersaiReadiness = computeCersaiReadiness(profile.cersai);
+  const cashBridge = evaluateCashBridge(profile);
   const indicativeExposure = pack.memo.exposure?.total ?? 0;
 
   const [decisionMode, setDecisionMode] = useState<BreDecisionType>('in_principle_sanction');
@@ -209,6 +218,14 @@ export function BrePackPage() {
     } finally {
       setCersaiBusy(null);
     }
+  };
+
+  const handleBridgeHaircutChange = (raw: string) => {
+    const value = Number(raw);
+    if (!Number.isFinite(value)) return;
+    updateCashBridge(profile.id, {
+      lenderHaircutPct: Math.min(MAX_LENDER_HAIRCUT_PCT, Math.max(MIN_LENDER_HAIRCUT_PCT, value)),
+    });
   };
 
   const handleInsuranceAddonToggle = (addon: InsuranceAddon) => {
@@ -488,7 +505,7 @@ export function BrePackPage() {
                 <div className="mt-3.5 grid grid-cols-2 gap-2.5">
                   <SmallStat label="GSTR-3B turnover" value={formatLakhs(pack.gst.gstr3bTurnover)} />
                   <SmallStat label="GSTR-1 turnover" value={formatLakhs(pack.gst.gstr1Turnover)} />
-                  <SmallStat label="Bank vs GST variance" value={formatPct(pack.gst.bankVariancePct)} hint="12% tolerance" />
+                  <SmallStat label="Residual GST–bank variance" value={formatPct(pack.gst.bankVariancePct)} hint="After non-bank bridge · 12% true-mismatch tolerance" />
                   <SmallStat label="GSTR-1 vs 3B" value={formatPct(pack.gst.gstr1Vs3bPct)} hint="5% tolerance" />
                 </div>
                 <div className="mt-3 flex-1 space-y-1.5">
@@ -694,6 +711,265 @@ export function BrePackPage() {
             <LockedCard
               title="AA Bank Cashflow & underwriting ratios"
               message="The AA Bank Summary scope is not included in the active consent. Bank cashflow, MAB, ratios, score, exposure and matched offers are unavailable in this BRE pack."
+            />
+          )}
+
+          {/* Cash & Non-Bank Reconciliation Bridge */}
+          {pack.aa ? (
+            <section className="card overflow-hidden border-emerald-200">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 bg-gradient-to-r from-emerald-50/50 via-white to-white px-5 py-4">
+                <div className="flex items-start gap-3">
+                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+                    <Wallet className="h-[18px] w-[18px]" aria-hidden="true" />
+                  </span>
+                  <div>
+                    <h3 className="text-[14.5px] font-extrabold tracking-tight text-navy-950">
+                      Cash &amp; Non-Bank Reconciliation Bridge
+                    </h3>
+                    <p className="mt-0.5 text-[11.5px] font-medium leading-relaxed text-slate-500">
+                      AA Bank Credits + Explained Non-Bank Bridge + Unexplained Variance + Cash Compliance Status
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone={cashBridge.trueMismatchFlag ? 'red' : 'emerald'} dot className="shrink-0">
+                    {cashBridge.trueMismatchFlag
+                      ? `Residual true mismatch · ${formatPct(cashBridge.residualUnexplainedPct)}`
+                      : 'Bridge reconciled'}
+                  </Badge>
+                  <Badge tone={cashBridge.caAttested ? 'emerald' : 'amber'} dot className="shrink-0">
+                    {cashBridge.caAttested ? 'Cash Book CA-attested' : 'Cash Book not attested'}
+                  </Badge>
+                  {cashBridge.compliance.flags.length > 0 && (
+                    <Badge tone="red" dot className="shrink-0">
+                      {cashBridge.compliance.flags.length} cash breach{cashBridge.compliance.flags.length === 1 ? '' : 'es'}
+                    </Badge>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid gap-5 p-5 lg:grid-cols-12">
+                <div className="space-y-3 lg:col-span-7">
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    <SmallStat
+                      label="AA Bank Credits · 100%"
+                      value={formatLakhs(cashBridge.annualBankCreditsLakhs)}
+                      hint="Linked bank accounts"
+                    />
+                    <SmallStat
+                      label="Explained Non-Bank Bridge"
+                      value={formatLakhs(cashBridge.explainedBridgeLakhs)}
+                      hint={`${formatPct(cashBridge.bridgeCoveragePct)} of raw gap`}
+                    />
+                    <SmallStat
+                      label="Unexplained Variance"
+                      value={formatLakhs(cashBridge.residualUnexplainedLakhs)}
+                      hint={`${formatPct(cashBridge.residualUnexplainedPct)} residual · threshold ${RESIDUAL_MISMATCH_THRESHOLD_PCT}%`}
+                    />
+                    <SmallStat
+                      label="Underwriting Turnover"
+                      value={formatLakhs(cashBridge.conservativeTurnoverLakhs)}
+                      hint={`Effective bank ${formatLakhs(cashBridge.effectiveBankCreditsLakhs)}`}
+                    />
+                  </div>
+
+                  <div className="rounded-2xl border border-slate-200 bg-white p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[10px] font-extrabold uppercase tracking-[0.1em] text-slate-400">
+                        Raw GST vs Bank gap waterfall
+                      </p>
+                      <span className="text-[10px] font-semibold text-slate-400">
+                        Bank {formatLakhs(cashBridge.annualBankCreditsLakhs)} vs GSTR-3B {formatLakhs(cashBridge.gstTurnoverLakhs)}
+                      </span>
+                    </div>
+                    <div className="mt-3 space-y-2.5">
+                      <div>
+                        <div className="mb-1 flex justify-between text-[10.5px] font-bold text-slate-600">
+                          <span>Raw GST vs Bank Gap</span>
+                          <span className="font-mono text-navy-950">{formatLakhs(cashBridge.rawGapLakhs)} ({formatPct(cashBridge.rawGapPct)})</span>
+                        </div>
+                        <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+                          <div className="h-full rounded-full bg-slate-400" style={{ width: cashBridge.rawGapLakhs > 0 ? '100%' : '0%' }} />
+                        </div>
+                      </div>
+                      <div>
+                        <div className="mb-1 flex justify-between text-[10.5px] font-bold text-slate-600">
+                          <span>Explained Non-Bank Bridge</span>
+                          <span className="font-mono text-emerald-800">{formatLakhs(cashBridge.explainedBridgeLakhs)}</span>
+                        </div>
+                        <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+                          {cashBridge.explainedBridgeLakhs > 0 && (
+                            <div
+                              className="flex h-full overflow-hidden rounded-full"
+                              style={{ width: `${Math.min(100, cashBridge.rawGapLakhs > 0 ? (cashBridge.explainedBridgeLakhs / cashBridge.rawGapLakhs) * 100 : 100)}%` }}
+                            >
+                              {CASH_BRIDGE_BUCKET_DEFINITIONS.map((definition) => {
+                                const value = cashBridge.buckets[definition.key];
+                                if (value <= 0) return null;
+                                return (
+                                  <div
+                                    key={definition.key}
+                                    title={`${definition.shortLabel}: ${formatLakhs(value)}`}
+                                    style={{
+                                      width: `${(value / cashBridge.explainedBridgeLakhs) * 100}%`,
+                                      backgroundColor: definition.color,
+                                    }}
+                                    className="h-full"
+                                  />
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="mb-1 flex justify-between text-[10.5px] font-bold text-slate-600">
+                          <span>Residual Unexplained Variance</span>
+                          <span className={cn('font-mono', cashBridge.trueMismatchFlag ? 'text-red-700' : 'text-emerald-700')}>
+                            {formatLakhs(cashBridge.residualUnexplainedLakhs)} ({formatPct(cashBridge.residualUnexplainedPct)})
+                          </span>
+                        </div>
+                        <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+                          <div
+                            className={cn('h-full rounded-full', cashBridge.trueMismatchFlag ? 'bg-red-500' : 'bg-emerald-500')}
+                            style={{ width: `${Math.min(100, cashBridge.rawGapLakhs > 0 ? (cashBridge.residualUnexplainedLakhs / cashBridge.rawGapLakhs) * 100 : 0)}%` }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                    <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                      {CASH_BRIDGE_BUCKET_DEFINITIONS.map((definition) => (
+                        <div key={definition.key} className="flex items-start justify-between gap-2 rounded-xl bg-slate-50/80 px-3 py-2">
+                          <div className="flex min-w-0 items-start gap-2">
+                            <span className="mt-1 h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: definition.color }} />
+                            <span className="text-[10.5px] font-semibold leading-snug text-slate-600">{definition.shortLabel}</span>
+                          </div>
+                          <span className="shrink-0 font-mono text-[11px] font-extrabold text-navy-950">
+                            {formatLakhs(cashBridge.buckets[definition.key])}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Cash compliance status */}
+                  {cashBridge.compliance.flags.length > 0 ? (
+                    <div className="rounded-2xl border border-red-200 bg-red-50/70 p-4" role="alert">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="flex items-center gap-1.5 text-[11.5px] font-extrabold text-red-900">
+                          <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+                          Cash Compliance Status — {cashBridge.compliance.flags.length} statutory breach{cashBridge.compliance.flags.length === 1 ? '' : 'es'}
+                        </p>
+                        <Badge tone="red">₹{formatNumberIN(cashBridge.compliance.penaltyExposureRupees, 0)} exposure</Badge>
+                      </div>
+                      <div className="mt-2 space-y-2">
+                        {cashBridge.compliance.flags.slice(0, 4).map((flag, index) => (
+                          <div key={`${flag.entryId}-${index}`} className="rounded-xl bg-white/85 px-3 py-2 ring-1 ring-red-200/70">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="text-[10.5px] font-extrabold text-red-950">{flag.title}</p>
+                              <Badge tone="red">{flag.consequence}</Badge>
+                            </div>
+                            <p className="mt-1 text-[10px] leading-relaxed text-red-900/90">{flag.detail}</p>
+                            <p className="mt-1 text-[9px] font-bold uppercase tracking-[0.08em] text-red-700/70">{flag.section} · {flag.legacySection}</p>
+                          </div>
+                        ))}
+                        {cashBridge.compliance.flags.length > 4 && (
+                          <p className="text-[10px] font-semibold text-red-800">+{cashBridge.compliance.flags.length - 4} more breaches in the SME Cash Compliance Ledger.</p>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-start gap-2.5 rounded-2xl border border-emerald-200 bg-emerald-50/60 px-4 py-3">
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+                      <div>
+                        <p className="text-[11.5px] font-extrabold text-emerald-900">Cash Compliance Status — clear</p>
+                        <p className="mt-0.5 text-[10.5px] leading-relaxed text-emerald-800/80">
+                          No active Sec 186 (old 269ST), Sec 36(4)/36(6) (old 40A(3)) or Sec 185/188 (old 269SS/269T) breach logged in the SME&apos;s Cash Compliance Ledger.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Haircut / underwriting weight */}
+                <div className="space-y-3 lg:col-span-5">
+                  <div className="rounded-2xl border border-navy-100 bg-navy-50/40 p-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-[10px] font-extrabold uppercase tracking-[0.1em] text-navy-700">Conservative underwriting weight</p>
+                        <p className="mt-0.5 text-[12.5px] font-extrabold text-navy-950">Lender haircut on Cash Book turnover</p>
+                      </div>
+                      <Badge tone={cashBridge.caAttested ? 'emerald' : 'amber'} dot className="shrink-0">
+                        {cashBridge.caAttested ? 'CA-attested' : 'Not attested'}
+                      </Badge>
+                    </div>
+                    <div className="mt-3 space-y-2 rounded-xl bg-white px-3.5 py-3 ring-1 ring-slate-200/80">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-medium text-slate-600">AA Linked Bank Credits — 100% weight</span>
+                        <span className="font-mono font-extrabold text-navy-950">{formatLakhs(cashBridge.annualBankCreditsLakhs)}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-medium text-slate-600">Cash Book Sales bucket</span>
+                        <span className="font-mono font-extrabold text-navy-950">{formatLakhs(cashBridge.buckets.cashBookSales)}</span>
+                      </div>
+                      <div className="border-t border-slate-100 pt-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] font-bold text-slate-700">Lender haircut / weight (0–50%)</span>
+                          <span className="font-mono text-[12.5px] font-extrabold text-navy-950">{formatNumberIN(cashBridge.lenderHaircutPct, 0)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={MIN_LENDER_HAIRCUT_PCT}
+                          max={MAX_LENDER_HAIRCUT_PCT}
+                          step={5}
+                          value={cashBridge.lenderHaircutPct}
+                          onChange={(event) => handleBridgeHaircutChange(event.target.value)}
+                          aria-label="Bank lender haircut on Cash Book turnover"
+                          className="mt-1.5 w-full accent-emerald-600"
+                        />
+                        <div className="flex justify-between text-[9px] font-bold text-slate-400">
+                          <span>0%</span>
+                          <span>25% default</span>
+                          <span>50%</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-2 text-[11px]">
+                        <span className="font-medium text-slate-600">Accepted cash ({formatNumberIN(100 - cashBridge.lenderHaircutPct, 0)}% weight)</span>
+                        <span className="font-mono font-extrabold text-emerald-700">{formatLakhs(cashBridge.acceptedCashTurnoverLakhs)}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-medium text-slate-600">Cash excluded from underwriting</span>
+                        <span className="font-mono font-extrabold text-amber-700">{formatLakhs(cashBridge.unacceptedCashTurnoverLakhs)}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-2 text-[11px]">
+                        <span className="font-bold text-navy-950">Underwriting-adjusted variance</span>
+                        <span className={cn('font-mono font-extrabold', cashBridge.underwritingVariancePct > RESIDUAL_MISMATCH_THRESHOLD_PCT ? 'text-red-700' : 'text-emerald-700')}>
+                          {formatPct(cashBridge.underwritingVariancePct)}
+                        </span>
+                      </div>
+                    </div>
+                    <p className={cn('mt-2.5 rounded-xl px-3 py-2 text-[10px] leading-relaxed', cashBridge.caAttested ? 'bg-emerald-50 text-emerald-900' : 'bg-amber-50 text-amber-950')}>
+                      {cashBridge.caAttested
+                        ? `Cash Book attested by ${cashBridge.caAttestedBy ?? profile.ca.name}${cashBridge.caAttestedAt ? ` on ${formatDate(cashBridge.caAttestedAt)}` : ''}. Cash turnover is included at ${formatNumberIN(100 - cashBridge.lenderHaircutPct, 0)}% weight; AA bank credits remain at 100%.`
+                        : 'Cash Book is not CA-attested yet — cash turnover is excluded (0% weight). Ask the SME / CA to complete “Verify & Attest Cash Book” in the CA Workbench. The haircut applies once attested.'}
+                    </p>
+                    {cashBridge.cashBookFile && (
+                      <p className="mt-2 text-[9.5px] font-medium leading-relaxed text-slate-500">
+                        Cash Book evidence: {cashBridge.cashBookFile.name} · SHA-256 <span className="font-mono">{shortHash(cashBridge.cashBookFile.sha256, 14, 8)}</span>
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5 text-[10.5px] leading-relaxed text-slate-500">
+                    <strong className="font-bold text-navy-950">Underwriting treatment:</strong> AA linked bank credits are always taken at 100%. Cash Book turnover is accepted only when CA-attested, and then at (100 − lender haircut)% weight. The resulting turnover feeds the readiness score and eligible exposure in this pack.
+                  </div>
+                </div>
+              </div>
+            </section>
+          ) : (
+            <LockedCard
+              title="Cash & Non-Bank Reconciliation Bridge"
+              message="AA Bank Summary scope is not consented by the SME — AA bank credits, the non-bank bridge, unexplained variance and cash compliance status are hidden."
             />
           )}
 

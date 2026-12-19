@@ -14,10 +14,12 @@ import {
   Send,
   ShieldCheck,
   Users,
+  Wallet,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { CA_MEMBERSHIP_NO } from '../data/catalog';
 import { BANK_CERTIFICATE_DEFINITIONS } from '../lib/ca';
+import { CASH_BRIDGE_BUCKET_DEFINITIONS, evaluateCashBridge } from '../lib/cashBridge';
 import { computeAnalytics } from '../lib/finance';
 import {
   formatDate,
@@ -128,6 +130,7 @@ export function CaWorkbenchPage() {
     switchProfile,
     certifyFinancials,
     certifyBankCertificate,
+    attestCashBridge,
     raiseClarification,
     toggleStatutoryChecklist,
     toast,
@@ -135,6 +138,7 @@ export function CaWorkbenchPage() {
   const [certifying, setCertifying] = useState(false);
   const [bankCertBusy, setBankCertBusy] = useState<CaBankCertificateType | null>(null);
   const [checklistBusy, setChecklistBusy] = useState<StatutoryChecklistId | null>(null);
+  const [attestBusy, setAttestBusy] = useState(false);
   const [queryOpen, setQueryOpen] = useState(false);
   const [queryCategory, setQueryCategory] = useState<ClarificationCategory>('missing_bills');
   const [querySubject, setQuerySubject] = useState('');
@@ -152,6 +156,7 @@ export function CaWorkbenchPage() {
   const onHold = openCaQueries.length > 0;
   const applicableChecklist = profile.statutoryChecklist.filter((item) => item.applicable);
   const doneChecklist = applicableChecklist.filter((item) => item.done).length;
+  const cashBridge = evaluateCashBridge(profile);
 
   useEffect(() => {
     setQueryOpen(false);
@@ -159,7 +164,19 @@ export function CaWorkbenchPage() {
     setQueryBusy(false);
     setBankCertBusy(null);
     setChecklistBusy(null);
+    setAttestBusy(false);
   }, [profile.id]);
+
+  const handleAttestCashBook = async (next: boolean) => {
+    setAttestBusy(true);
+    try {
+      await attestCashBridge(profile.id, next);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : 'Could not update Cash Book attestation.', 'error');
+    } finally {
+      setAttestBusy(false);
+    }
+  };
 
   const buildQueryTemplate = (category: ClarificationCategory): { subject: string; detail: string } => {
     if (category === 'missing_bills') {
@@ -746,6 +763,159 @@ export function CaWorkbenchPage() {
           </section>
         </div>
       </div>
+
+      {/* Cash & Non-Bank Reconciliation Bridge — CA review */}
+      <section className="card overflow-hidden border-emerald-200">
+        <div className="flex flex-col gap-3 border-b border-slate-100 bg-gradient-to-r from-emerald-50/60 via-white to-white px-5 py-4 lg:flex-row lg:items-start lg:justify-between">
+          <div className="flex items-start gap-3">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+              <Wallet className="h-5 w-5" aria-hidden="true" />
+            </span>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-[15px] font-extrabold tracking-tight text-navy-950">
+                  Cash &amp; Non-Bank Bridge — CA review
+                </h3>
+                <Badge tone={cashBridge.caAttested ? 'emerald' : 'amber'} dot>
+                  {cashBridge.caAttested ? 'Cash Book CA-attested' : 'Cash Book not attested'}
+                </Badge>
+                {cashBridge.compliance.flags.length > 0 && (
+                  <Badge tone="red" dot>
+                    {cashBridge.compliance.flags.length} cash compliance breach{cashBridge.compliance.flags.length === 1 ? '' : 'es'}
+                  </Badge>
+                )}
+              </div>
+              <p className="mt-0.5 max-w-3xl text-[11.5px] leading-relaxed text-slate-500">
+                Review {profile.shortName}&apos;s non-bank bridge and statutory cash compliance flags. Attesting the Cash Book allows the Bank to include cash turnover at a conservative weight (default 25% lender haircut; 0% until attested).
+              </p>
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-col items-stretch gap-1.5 sm:flex-row sm:items-center lg:flex-col lg:items-end">
+            <Button
+              variant={cashBridge.caAttested ? 'secondary' : 'emerald'}
+              size="sm"
+              aria-pressed={cashBridge.caAttested}
+              disabled={attestBusy}
+              onClick={() => void handleAttestCashBook(!cashBridge.caAttested)}
+            >
+              {attestBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : cashBridge.caAttested ? (
+                <BadgeCheck className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {attestBusy
+                ? 'Updating attestation…'
+                : cashBridge.caAttested
+                  ? 'Cash Book Attested ✓ — Withdraw'
+                  : 'Verify & Attest Cash Book'}
+            </Button>
+            <span className="text-[10px] font-medium text-slate-400">
+              {cashBridge.caAttested
+                ? `Attested by ${cashBridge.caAttestedBy ?? profile.ca.name}${cashBridge.caAttestedAt ? ` · ${formatDate(cashBridge.caAttestedAt)}` : ''}`
+                : '1-click toggle · feeds Bank underwriting weight'}
+            </span>
+          </div>
+        </div>
+
+        <div className="grid gap-4 p-5 lg:grid-cols-12">
+          <div className="space-y-3 lg:col-span-7">
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5">
+                <p className="text-[9px] font-extrabold uppercase tracking-[0.09em] text-slate-400">Raw GST vs Bank Gap</p>
+                <p className="mt-1 text-[16px] font-extrabold text-navy-950">{formatLakhs(cashBridge.rawGapLakhs)}</p>
+                <p className="mt-0.5 text-[9.5px] font-semibold text-slate-500">{formatPct(cashBridge.rawGapPct)} raw</p>
+              </div>
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-3 py-2.5">
+                <p className="text-[9px] font-extrabold uppercase tracking-[0.09em] text-emerald-700">Explained Bridge</p>
+                <p className="mt-1 text-[16px] font-extrabold text-emerald-900">{formatLakhs(cashBridge.explainedBridgeLakhs)}</p>
+                <p className="mt-0.5 text-[9.5px] font-semibold text-emerald-800/80">{formatPct(cashBridge.bridgeCoveragePct)} coverage</p>
+              </div>
+              <div className={cn('rounded-xl border px-3 py-2.5', cashBridge.trueMismatchFlag ? 'border-red-200 bg-red-50/70' : 'border-slate-200 bg-slate-50/70')}>
+                <p className={cn('text-[9px] font-extrabold uppercase tracking-[0.09em]', cashBridge.trueMismatchFlag ? 'text-red-700' : 'text-slate-400')}>Residual Unexplained</p>
+                <p className={cn('mt-1 text-[16px] font-extrabold', cashBridge.trueMismatchFlag ? 'text-red-900' : 'text-navy-950')}>{formatLakhs(cashBridge.residualUnexplainedLakhs)}</p>
+                <p className={cn('mt-0.5 text-[9.5px] font-semibold', cashBridge.trueMismatchFlag ? 'text-red-800/80' : 'text-slate-500')}>{formatPct(cashBridge.residualUnexplainedPct)} residual</p>
+              </div>
+              <div className="rounded-xl border border-navy-100 bg-navy-50/50 px-3 py-2.5">
+                <p className="text-[9px] font-extrabold uppercase tracking-[0.09em] text-navy-600">Underwriting Turnover</p>
+                <p className="mt-1 text-[16px] font-extrabold text-navy-950">{formatLakhs(cashBridge.conservativeTurnoverLakhs)}</p>
+                <p className="mt-0.5 text-[9.5px] font-semibold text-slate-500">haircut {formatNumberIN(cashBridge.lenderHaircutPct, 0)}%</p>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+              <p className="text-[10px] font-extrabold uppercase tracking-[0.1em] text-slate-400">Non-bank bridge buckets</p>
+              <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                {CASH_BRIDGE_BUCKET_DEFINITIONS.map((definition) => (
+                  <div key={definition.key} className="flex items-start justify-between gap-3 rounded-lg bg-slate-50/80 px-3 py-2">
+                    <div className="flex min-w-0 items-start gap-2">
+                      <span className="mt-1 h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: definition.color }} />
+                      <span className="text-[10.5px] font-semibold leading-snug text-slate-600">{definition.shortLabel}</span>
+                    </div>
+                    <span className="shrink-0 font-mono text-[11px] font-extrabold text-navy-950">{formatLakhs(cashBridge.buckets[definition.key])}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg bg-slate-50 px-3 py-2 text-[10.5px] font-semibold text-slate-500">
+                <span>AA bank credits 100%: <strong className="font-mono text-navy-950">{formatLakhs(cashBridge.annualBankCreditsLakhs)}</strong></span>
+                <span>Cash accepted ({formatNumberIN(100 - cashBridge.lenderHaircutPct, 0)}%): <strong className="font-mono text-emerald-700">{formatLakhs(cashBridge.acceptedCashTurnoverLakhs)}</strong></span>
+                <span>Excluded cash: <strong className="font-mono text-amber-700">{formatLakhs(cashBridge.unacceptedCashTurnoverLakhs)}</strong></span>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-3 lg:col-span-5">
+            {cashBridge.compliance.flags.length > 0 ? (
+              <div className="rounded-2xl border border-red-200 bg-red-50/70 p-3.5" role="alert">
+                <p className="flex items-center gap-1.5 text-[11.5px] font-extrabold text-red-900">
+                  <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+                  Statutory cash compliance red flags ({cashBridge.compliance.flags.length})
+                </p>
+                <div className="mt-2 space-y-2">
+                  {cashBridge.compliance.flags.slice(0, 4).map((flag, index) => (
+                    <div key={`${flag.entryId}-${index}`} className="rounded-xl bg-white/85 px-3 py-2 ring-1 ring-red-200/70">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[10.5px] font-extrabold text-red-950">{flag.title}</p>
+                        <Badge tone="red">{flag.consequence}</Badge>
+                      </div>
+                      <p className="mt-1 text-[10px] leading-relaxed text-red-900/90">{flag.detail}</p>
+                      <p className="mt-1 text-[9px] font-bold uppercase tracking-[0.08em] text-red-700/70">{flag.section} · {flag.legacySection}</p>
+                    </div>
+                  ))}
+                  {cashBridge.compliance.flags.length > 4 && (
+                    <p className="text-[10px] font-semibold text-red-800">+{cashBridge.compliance.flags.length - 4} more flagged entries in AA Reconciler.</p>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-start gap-2.5 rounded-2xl border border-emerald-200 bg-emerald-50/60 px-3.5 py-3 text-[11px] leading-relaxed text-emerald-950">
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+                <span>
+                  <strong className="font-extrabold">No statutory cash compliance breaches.</strong> Logged cash entries are within Sec 186 (old 269ST), Sec 36(4)/36(6) (old 40A(3)) and Sec 185/188 (old 269SS/269T) limits.
+                </span>
+              </div>
+            )}
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-3 text-[10.5px] leading-relaxed text-slate-500">
+              <p className="font-extrabold text-navy-950">Cash Book / Ledger evidence</p>
+              {cashBridge.cashBookFile ? (
+                <>
+                  <p className="mt-1 truncate font-semibold text-navy-950">{cashBridge.cashBookFile.name}</p>
+                  <p className="mt-0.5">Uploaded {formatDate(cashBridge.cashBookFile.uploadedAt)} · SHA-256 <span className="font-mono">{shortHash(cashBridge.cashBookFile.sha256, 16, 10)}</span></p>
+                </>
+              ) : (
+                <p className="mt-1 text-amber-800">No Cash Book / Ledger file attached by the SME yet — request it via Raise Query before attesting if required.</p>
+              )}
+              {!cashBridge.caAttested && (
+                <p className="mt-2 rounded-lg bg-amber-50 px-2.5 py-2 text-amber-900">
+                  Until attested, the Bank BRE Pack applies <strong>0% weight</strong> to cash book turnover and does not give credit for unbanked cash.
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Bank Certificates & CMA Desk */}
       <section className="card overflow-hidden">

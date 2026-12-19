@@ -4,6 +4,7 @@ import {
   getLender,
 } from '../data/catalog';
 import type {
+  CashBridgeState,
   ExposureProduct,
   ExposureResult,
   Filing,
@@ -19,9 +20,11 @@ import type {
   ScoreResult,
   TaxSummary,
 } from '../types';
+import { evaluateCashBridgeFor, evaluateCashCompliance } from './cashBridge';
 import {
   clamp,
   formatLakhs,
+  formatNumberIN,
   formatPct,
   formatRatioPlain,
   getConsentStatus,
@@ -41,7 +44,10 @@ export function estimateAnnualTax(ebitda: number, revenue: number): number {
   return round2(pbtProxy * 0.25 * 1.04);
 }
 
-export function computeFinancialMetrics(financials: Financials): FinancialMetrics {
+export function computeFinancialMetrics(
+  financials: Financials,
+  cashBridge?: CashBridgeState,
+): FinancialMetrics {
   const annualBankCredits = round2(sum(financials.monthlyBankCredits));
   const gstTurnover = round2(sum(financials.monthlyGstr3b));
   const gstr1Turnover = round2(sum(financials.monthlyGstr1));
@@ -49,13 +55,10 @@ export function computeFinancialMetrics(financials: Financials): FinancialMetric
   const avgMonthlyBankCredits = annualBankCredits / 12;
   const avgMonthlyGst3b = gstTurnover / 12;
 
+  const bridge = evaluateCashBridgeFor(financials, cashBridge);
   const gstBankGap = round2(annualBankCredits - gstTurnover);
-  const gstBankVariancePct =
-    gstTurnover > 0
-      ? round2((Math.abs(gstBankGap) / gstTurnover) * 100)
-      : annualBankCredits > 0
-        ? 100
-        : 0;
+  const gstBankVariancePct = bridge.residualUnexplainedPct;
+  const gstBankVarianceFlag = bridge.trueMismatchFlag;
   const gstr1Vs3bPct =
     gstTurnover > 0
       ? round2((Math.abs(gstr1Turnover - gstTurnover) / gstTurnover) * 100)
@@ -114,9 +117,30 @@ export function computeFinancialMetrics(financials: Financials): FinancialMetric
     avgMonthlyBankCredits: round2(avgMonthlyBankCredits),
     avgMonthlyGst3b: round2(avgMonthlyGst3b),
     gstBankVariancePct,
+    rawGstBankVariancePct: bridge.rawGapPct,
+    rawGstBankGapLakhs: bridge.rawGapLakhs,
+    explainedBridgeLakhs: bridge.explainedBridgeLakhs,
+    residualUnexplainedLakhs: bridge.residualUnexplainedLakhs,
+    residualUnexplainedPct: bridge.residualUnexplainedPct,
+    bridgeCoveragePct: bridge.bridgeCoveragePct,
+    cashBookSalesLakhs: bridge.buckets.cashBookSales,
+    creditSalesLakhs: bridge.buckets.creditSales,
+    unlinkedBankLakhs: bridge.buckets.unlinkedBank,
+    contraOffsetsLakhs: bridge.buckets.contraOffsets,
+    caAttestedCashBook: bridge.caAttested,
+    lenderHaircutPct: bridge.lenderHaircutPct,
+    acceptedCashTurnoverLakhs: bridge.acceptedCashTurnoverLakhs,
+    unacceptedCashTurnoverLakhs: bridge.unacceptedCashTurnoverLakhs,
+    underwritingGstTurnoverLakhs: bridge.underwritingGstTurnoverLakhs,
+    underwritingBookRevenueLakhs: bridge.underwritingBookRevenueLakhs,
+    effectiveBankCreditsLakhs: bridge.effectiveBankCreditsLakhs,
+    underwritingVariancePct: bridge.underwritingVariancePct,
+    conservativeTurnoverLakhs: bridge.conservativeTurnoverLakhs,
+    cashComplianceFlagCount: bridge.compliance.flags.length,
+    cashCompliancePenaltyExposureRupees: bridge.compliance.penaltyExposureRupees,
     gstr1Vs3bPct,
     gstBankGap,
-    gstBankVarianceFlag: gstBankVariancePct > 12,
+    gstBankVarianceFlag,
     gstr1MismatchFlag: gstr1Vs3bPct > 5,
     ebitda,
     ebitdaMarginPct,
@@ -235,11 +259,20 @@ export function computeScore(
   const filingPoints = clamp(6 - compliance.overdueCount * 2.5, 0, 6);
 
   const cashflowPoints = scoreMabCoverage(metrics.mabCoverage) + scoreCashflowBuffer(metrics.cashflowBufferPct);
-  const gstPoints = scoreGstIntegrity(metrics.gstBankVariancePct, metrics.gstr1Vs3bPct);
+  const gstPoints = scoreGstIntegrity(metrics.underwritingVariancePct, metrics.gstr1Vs3bPct);
   const dscrPoints = scoreDscr(metrics.dscr);
   const leveragePoints = scoreCurrentRatio(metrics.currentRatio) + scoreDebtToEquity(metrics.debtToEquity);
   const disciplinePoints = (metrics.disciplineScore / 100) * 15;
-  const compliancePoints = docPoints + filingPoints;
+  const cashCompliancePenalty = Math.min(3, metrics.cashComplianceFlagCount * 1);
+  const cashUnderwritingPenalty =
+    metrics.unacceptedCashTurnoverLakhs > 0
+      ? Math.min(1.5, (metrics.unacceptedCashTurnoverLakhs / Math.max(1, metrics.gstTurnover)) * 100 * 1.2)
+      : 0;
+  const compliancePoints = clamp(
+    docPoints + filingPoints - cashCompliancePenalty - cashUnderwritingPenalty,
+    0,
+    10,
+  );
 
   const components: ScoreComponent[] = [
     {
@@ -254,7 +287,7 @@ export function computeScore(
       label: 'GST & Turnover Integrity',
       weight: 20,
       score: round1(gstPoints),
-      summary: `Bank–GST variance ${formatPct(metrics.gstBankVariancePct)} · GSTR-1 vs 3B ${formatPct(metrics.gstr1Vs3bPct)}`,
+      summary: `Residual variance ${formatPct(metrics.residualUnexplainedPct)} · underwriting ${formatPct(metrics.underwritingVariancePct)} · GSTR-1 vs 3B ${formatPct(metrics.gstr1Vs3bPct)}`,
     },
     {
       id: 'dscr',
@@ -282,7 +315,7 @@ export function computeScore(
       label: 'Compliance & Documentation',
       weight: 10,
       score: round1(compliancePoints),
-      summary: `${verifiedCoreCount}/6 core documents verified · ${compliance.overdueCount} overdue filing${compliance.overdueCount === 1 ? '' : 's'}`,
+      summary: `${verifiedCoreCount}/6 core documents verified · ${compliance.overdueCount} overdue filing${compliance.overdueCount === 1 ? '' : 's'}${metrics.cashComplianceFlagCount > 0 ? ` · ${metrics.cashComplianceFlagCount} cash breach(es)` : ''}`,
     },
   ];
 
@@ -300,10 +333,7 @@ export function computeExposure(
   score: ScoreResult,
 ): ExposureResult {
   const scoreFactor = 0.25 + (score.total / 100) * 0.75;
-  const conservativeTurnover = Math.max(
-    0,
-    Math.min(metrics.gstTurnover, metrics.annualBankCredits, metrics.balanceSheetRevenue),
-  );
+  const conservativeTurnover = Math.max(0, metrics.conservativeTurnoverLakhs);
 
   // 1. Working Capital CC/OD: 20% of conservative turnover, risk-adjusted.
   const wcBase = conservativeTurnover * 0.2;
@@ -340,9 +370,12 @@ export function computeExposure(
       formula: '20% of conservative turnover × readiness factor × reconciliation haircuts',
       drivers: [
         `20% of conservative turnover (${formatLakhs(conservativeTurnover)})`,
+        metrics.caAttestedCashBook
+          ? `AA bank credits 100% + CA-attested cash book at ${formatNumberIN(100 - metrics.lenderHaircutPct, 0)}% weight (${formatLakhs(metrics.acceptedCashTurnoverLakhs)} accepted)`
+          : 'AA bank credits 100% · cash book not CA-attested (0% weight)',
         `Readiness factor ${Math.round(scoreFactor * 100)}%`,
         metrics.gstBankVarianceFlag
-          ? '25% GST–bank mismatch haircut applied'
+          ? '25% residual GST–bank mismatch haircut applied'
           : metrics.gstr1MismatchFlag
             ? '10% GSTR-1/3B mismatch haircut applied'
             : 'No reconciliation haircut',
@@ -411,15 +444,33 @@ export function detectRedFlags(
   const fin = profile.financials;
 
   if (metrics.gstBankVarianceFlag) {
-    const gap = Math.abs(metrics.gstBankGap);
     flags.push({
       id: 'gst-bank-variance',
-      severity: metrics.gstBankVariancePct > 20 ? 'critical' : 'high',
+      severity: metrics.residualUnexplainedPct > 20 ? 'critical' : 'high',
       area: 'gst',
-      title: `Bank credits vs GSTR-3B turnover variance at ${formatPct(metrics.gstBankVariancePct)}`,
-      detail: `Annual bank credits of ${formatLakhs(metrics.annualBankCredits)} differ from GSTR-3B turnover of ${formatLakhs(metrics.gstTurnover)} by ${formatLakhs(gap)}. This is above the 12% tolerance most lenders use for GST-based turnover underwriting.`,
-      fix: 'Reconcile non-GST bank receipts (loan disbursements, inter-account transfers, capital introduced) and unreported sales. File DRC-03 or amend the return where turnover was under-reported, then refresh the AA sync.',
-      impact: '+8–12 score points; unlocks HDFC / ICICI working-capital pricing',
+      title: `Residual unexplained GST–bank variance at ${formatPct(metrics.residualUnexplainedPct)} after non-bank bridge`,
+      detail: `Raw GST vs bank gap is ${formatLakhs(metrics.rawGstBankGapLakhs)} (${formatPct(metrics.rawGstBankVariancePct)}): annual bank credits ${formatLakhs(metrics.annualBankCredits)} vs GSTR-3B turnover ${formatLakhs(metrics.gstTurnover)}. The Cash & Non-Bank Bridge explains ${formatLakhs(metrics.explainedBridgeLakhs)} (${formatPct(metrics.bridgeCoveragePct)} coverage), leaving ${formatLakhs(metrics.residualUnexplainedLakhs)} unexplained — above the 12% true-mismatch tolerance.`,
+      fix: 'Reconcile the residual unexplained gap: upload the Cash Book / Ledger, support credit-sales and unlinked-account settlements, document contra offsets, and explain any non-GST bank receipts (loans, inter-account transfers, capital). File DRC-03 or amend returns where turnover was under-reported.',
+      impact: '+8–12 score points; clears the true mismatch red flag for GST-based turnover underwriting',
+    });
+  }
+
+  const cashCompliance = evaluateCashCompliance(profile.cashBridge?.entries);
+  if (cashCompliance.flags.length > 0) {
+    const rules = Array.from(
+      new Set(cashCompliance.flags.map((flag) => `${flag.section} (${flag.legacySection})`)),
+    ).join(', ');
+    flags.push({
+      id: 'cash-compliance',
+      severity: 'critical',
+      area: 'cash',
+      title: `Statutory cash compliance breach — ${cashCompliance.flags.length} cash transaction${cashCompliance.flags.length === 1 ? '' : 's'} flagged`,
+      detail: `${rules}. Flagged cash value / exposure: ₹${formatNumberIN(cashCompliance.penaltyExposureRupees, 0)}. ${cashCompliance.flags
+        .slice(0, 2)
+        .map((flag) => flag.detail)
+        .join(' ')}${cashCompliance.flags.length > 2 ? ` (+${cashCompliance.flags.length - 2} more)` : ''}`,
+      fix: 'Keep cash receipts below ₹2,00,000 per person/day, cash business expenses within ₹10,000/day/person (₹35,000 for goods-carriage transporters), and route loans, deposits and property advances of ₹20,000 or more through banking channels. Remove or restructure flagged entries and consult your CA before filing.',
+      impact: 'Avoids 100% penalty / expense disallowance exposure and protects credit approval',
     });
   }
 
@@ -703,7 +754,7 @@ export function computeTaxSummary(profile: Profile, now: Date): TaxSummary {
 }
 
 export function computeAnalytics(profile: Profile, now: Date): ProfileAnalytics {
-  const metrics = computeFinancialMetrics(profile.financials);
+  const metrics = computeFinancialMetrics(profile.financials, profile.cashBridge);
   const compliance = computeFilingCompliance(profile.filings, now);
   const score = computeScore(profile, metrics, compliance);
   const exposure = computeExposure(profile.financials, metrics, score);

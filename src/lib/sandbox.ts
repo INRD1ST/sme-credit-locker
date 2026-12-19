@@ -24,7 +24,7 @@ export async function fetchSandboxDocuments(
   now: Date = new Date(),
 ): Promise<VaultDocument[]> {
   const periods = getPeriodLabels(now);
-  const metrics = computeFinancialMetrics(profile.financials);
+  const metrics = computeFinancialMetrics(profile.financials, profile.cashBridge);
   const datasets = SANDBOX_DATASETS.filter((dataset) => datasetIds.includes(dataset.id));
   const docs: VaultDocument[] = [];
 

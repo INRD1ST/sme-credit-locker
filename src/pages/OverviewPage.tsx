@@ -52,7 +52,7 @@ interface ActionItem {
 }
 
 function pageForFlag(flag: RedFlag): PageId {
-  if (flag.area === 'gst') return 'reconciler';
+  if (flag.area === 'gst' || flag.area === 'cash') return 'reconciler';
   if (flag.area === 'compliance') return 'compliance';
   if (flag.area === 'documents') return 'locker';
   return 'credit';
@@ -60,6 +60,7 @@ function pageForFlag(flag: RedFlag): PageId {
 
 function flagIcon(flag: RedFlag): ComponentType<{ className?: string }> {
   if (flag.area === 'gst') return Landmark;
+  if (flag.area === 'cash') return PiggyBank;
   if (flag.area === 'compliance') return Receipt;
   if (flag.area === 'documents') return FileText;
   return ShieldCheck;
@@ -129,7 +130,7 @@ export function OverviewPage() {
       actions.push({
         title: flag.title,
         description: flag.fix,
-        cta: flag.area === 'documents' ? 'Open locker' : flag.area === 'compliance' ? 'Open copilot' : flag.area === 'gst' ? 'Reconcile' : 'Open shield',
+        cta: flag.area === 'documents' ? 'Open locker' : flag.area === 'compliance' ? 'Open copilot' : flag.area === 'gst' || flag.area === 'cash' ? 'Reconcile' : 'Open shield',
         onClick: () => navigate(pageForFlag(flag)),
         icon: flagIcon(flag),
         tone: flag.severity === 'critical' || flag.severity === 'high' ? 'red' : 'amber',
@@ -175,7 +176,7 @@ export function OverviewPage() {
     {
       label: 'Annual bank credits',
       value: formatLakhs(metrics.annualBankCredits),
-      footer: `vs GSTR-3B ${formatLakhs(metrics.gstTurnover)} · ${formatPct(metrics.gstBankVariancePct)} variance`,
+      footer: `vs GSTR-3B ${formatLakhs(metrics.gstTurnover)} · ${formatPct(metrics.gstBankVariancePct)} residual (${formatLakhs(metrics.explainedBridgeLakhs)} bridge)`,
       icon: Landmark,
       iconClass: 'bg-emerald-50 text-emerald-700',
       page: 'reconciler',
@@ -283,12 +284,14 @@ export function OverviewPage() {
             <p className="mt-0.5 text-[11px] font-medium text-navy-200">Across working capital, term &amp; invoice facilities</p>
           </div>
           <div>
-            <p className="text-[10px] font-extrabold uppercase tracking-[0.11em] text-navy-300">GST vs bank variance</p>
+            <p className="text-[10px] font-extrabold uppercase tracking-[0.11em] text-navy-300">Residual GST vs bank variance</p>
             <p className={cn('mt-1 text-[22px] font-extrabold tracking-tight', metrics.gstBankVarianceFlag ? 'text-amber-300' : 'text-white')}>
               {formatPct(metrics.gstBankVariancePct)}
             </p>
             <p className="mt-0.5 text-[11px] font-medium text-navy-200">
-              {metrics.gstBankVarianceFlag ? 'Above the 12% lender threshold' : 'Within the 12% lender threshold'}
+              {metrics.gstBankVarianceFlag
+                ? `Unexplained above 12% · raw gap ${formatPct(metrics.rawGstBankVariancePct)}`
+                : `Bridge-reconciled · raw gap ${formatPct(metrics.rawGstBankVariancePct)} explained ${formatLakhs(metrics.explainedBridgeLakhs)}`}
             </p>
           </div>
           <div>
@@ -354,7 +357,7 @@ export function OverviewPage() {
             </div>
           </div>
           <Button variant="secondary" size="sm" onClick={() => navigate(pageForFlag(topFlag))} className="shrink-0">
-            {topFlag.area === 'documents' ? 'Open locker' : topFlag.area === 'compliance' ? 'Open copilot' : topFlag.area === 'gst' ? 'Reconcile now' : 'Open shield'}
+            {topFlag.area === 'documents' ? 'Open locker' : topFlag.area === 'compliance' ? 'Open copilot' : topFlag.area === 'gst' || topFlag.area === 'cash' ? 'Reconcile now' : 'Open shield'}
             <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
           </Button>
         </div>
@@ -570,7 +573,7 @@ export function OverviewPage() {
               </p>
             </div>
             <Badge tone={metrics.gstBankVarianceFlag ? 'amber' : 'emerald'} dot>
-              {metrics.gstBankVarianceFlag ? `Variance ${formatPct(metrics.gstBankVariancePct)} · review` : `Variance ${formatPct(metrics.gstBankVariancePct)} · healthy`}
+              {metrics.gstBankVarianceFlag ? `Residual variance ${formatPct(metrics.gstBankVariancePct)} · true mismatch` : `Residual variance ${formatPct(metrics.gstBankVariancePct)} · bridge-reconciled`}
             </Badge>
           </div>
           <div className="mt-4 flex-1 pt-4">

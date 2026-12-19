@@ -235,7 +235,7 @@ export function buildItrFinancialPatch(
 
 /** Build a ready-to-upload sample ITR JSON for the active profile. */
 export function buildSampleItrJson(profile: Profile, now: Date = new Date()): string {
-  const metrics = computeFinancialMetrics(profile.financials);
+  const metrics = computeFinancialMetrics(profile.financials, profile.cashBridge);
   const periods = getPeriodLabels(now);
   const grossTurnover = round2(metrics.balanceSheetRevenue);
   const taxPaid = round2(metrics.estimatedAnnualTax);

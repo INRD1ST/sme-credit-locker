@@ -142,7 +142,11 @@ export type AuditAction =
   | 'ca_checklist_updated'
   | 'sanction_decision_recorded'
   | 'cersai_readiness_updated'
-  | 'registry_rejected';
+  | 'registry_rejected'
+  | 'cash_bridge_attested'
+  | 'cash_book_uploaded'
+  | 'cash_entry_logged'
+  | 'cash_entry_removed';
 
 export interface AuditEvent {
   id: string;
@@ -519,6 +523,85 @@ export interface ContactActivity {
   token: string;
 }
 
+/* ---------- Cash & Non-Bank Reconciliation Bridge ---------- */
+
+export interface CashBridgeBuckets {
+  /** Cash Book Sales (counter cash & direct cash expenses) in ₹ Lakhs. */
+  cashBookSales: number;
+  /** Credit Sales / Pending Debtors (receivables) in ₹ Lakhs. */
+  creditSales: number;
+  /** Unlinked Bank / UPI QR / Net Gateway settlements in ₹ Lakhs. */
+  unlinkedBank: number;
+  /** Contra / Direct Party Offsets in ₹ Lakhs. */
+  contraOffsets: number;
+}
+
+export interface CashBridgeFile {
+  name: string;
+  size: number;
+  mimeType: string;
+  sha256: string;
+  uploadedAt: string;
+}
+
+export type CashEntryType =
+  | 'cash_receipt'
+  | 'cash_expense'
+  | 'cash_expense_transport'
+  | 'cash_loan_deposit_accepted'
+  | 'cash_loan_deposit_repaid';
+
+export interface CashComplianceEntry {
+  id: string;
+  type: CashEntryType;
+  /** Date in YYYY-MM-DD format (used for per-day aggregation). */
+  date: string;
+  party: string;
+  /** Amount in ₹ (not Lakhs). */
+  amountRupees: number;
+  note?: string;
+  createdAt: string;
+}
+
+export interface CashBridgeState {
+  buckets: CashBridgeBuckets;
+  /** Lender haircut / weight applied to CA-attested Cash Book turnover (0–50%). Default 25%. */
+  lenderHaircutPct: number;
+  caAttested: boolean;
+  caAttestedAt?: string;
+  caAttestedBy?: string;
+  cashBookFile?: CashBridgeFile;
+  entries: CashComplianceEntry[];
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export type CashComplianceRule = 'sec_186' | 'sec_36_4' | 'sec_185' | 'sec_188';
+
+export interface CashComplianceFlag {
+  entryId: string;
+  rule: CashComplianceRule;
+  section: string;
+  legacySection: string;
+  consequence: string;
+  title: string;
+  entryType: CashEntryType;
+  date: string;
+  party: string;
+  amountRupees: number;
+  thresholdRupees: number;
+  groupTotalRupees?: number;
+  detail: string;
+}
+
+export interface CashComplianceEvaluation {
+  flags: CashComplianceFlag[];
+  totalFlaggedRupees: number;
+  penaltyExposureRupees: number;
+  status: 'clear' | 'breach';
+  countsByRule: Record<CashComplianceRule, number>;
+}
+
 export interface Profile {
   id: ProfileId;
   name: string;
@@ -552,6 +635,7 @@ export interface Profile {
   stockStatement: StockStatement;
   insurance: InsuranceState;
   contactActivity: ContactActivity[];
+  cashBridge: CashBridgeState;
   caBankCertificates: CaBankCertificate[];
   clarifications: ClarificationRequest[];
   statutoryChecklist: StatutoryChecklistItem[];
@@ -587,7 +671,31 @@ export interface FinancialMetrics {
   balanceSheetRevenue: number;
   avgMonthlyBankCredits: number;
   avgMonthlyGst3b: number;
+  /** Residual unexplained GST-vs-bank variance % (after non-bank bridge). Drives true-mismatch flags. */
   gstBankVariancePct: number;
+  /** Raw |AA bank credits − GSTR-3B turnover| ÷ GSTR-3B turnover (before bridge). */
+  rawGstBankVariancePct: number;
+  /** Raw absolute GST-vs-bank gap in ₹ Lakhs (before bridge). */
+  rawGstBankGapLakhs: number;
+  explainedBridgeLakhs: number;
+  residualUnexplainedLakhs: number;
+  residualUnexplainedPct: number;
+  bridgeCoveragePct: number;
+  cashBookSalesLakhs: number;
+  creditSalesLakhs: number;
+  unlinkedBankLakhs: number;
+  contraOffsetsLakhs: number;
+  caAttestedCashBook: boolean;
+  lenderHaircutPct: number;
+  acceptedCashTurnoverLakhs: number;
+  unacceptedCashTurnoverLakhs: number;
+  underwritingGstTurnoverLakhs: number;
+  underwritingBookRevenueLakhs: number;
+  effectiveBankCreditsLakhs: number;
+  underwritingVariancePct: number;
+  conservativeTurnoverLakhs: number;
+  cashComplianceFlagCount: number;
+  cashCompliancePenaltyExposureRupees: number;
   gstr1Vs3bPct: number;
   gstBankGap: number;
   gstBankVarianceFlag: boolean;
@@ -650,7 +758,7 @@ export interface RedFlag {
   detail: string;
   fix: string;
   impact: string;
-  area: 'gst' | 'banking' | 'leverage' | 'discipline' | 'compliance' | 'documents';
+  area: 'gst' | 'banking' | 'leverage' | 'discipline' | 'compliance' | 'documents' | 'cash';
 }
 
 export interface LenderOffer {
