@@ -6,6 +6,7 @@ import { TopBar } from './components/TopBar';
 import { ToastStack } from './components/ToastStack';
 import { SettingsModal } from './components/SettingsModal';
 import { ExportModal } from './components/ExportModal';
+import { RoleLoginScreen } from './components/RoleLoginScreen';
 import { OverviewPage } from './pages/OverviewPage';
 import { LockerPage } from './pages/LockerPage';
 import { CollateralPage } from './pages/CollateralPage';
@@ -14,6 +15,8 @@ import { ReconcilerPage } from './pages/ReconcilerPage';
 import { CreditAnalyzerPage } from './pages/CreditAnalyzerPage';
 import { ConsentManagerPage } from './pages/ConsentManagerPage';
 import { CompliancePage } from './pages/CompliancePage';
+import { InsurancePage } from './pages/InsurancePage';
+import { ContactDeskPage } from './pages/ContactDeskPage';
 import { CaWorkbenchPage } from './pages/CaWorkbenchPage';
 import { BrePackPage } from './pages/BrePackPage';
 import { LenderDataRoomPage } from './pages/LenderDataRoomPage';
@@ -46,6 +49,10 @@ function PageRenderer() {
       return <ConsentManagerPage />;
     case 'compliance':
       return <CompliancePage />;
+    case 'insurance':
+      return <InsurancePage />;
+    case 'contact-desk':
+      return <ContactDeskPage />;
     case 'overview':
     default:
       return <OverviewPage />;
@@ -53,11 +60,15 @@ function PageRenderer() {
 }
 
 function AppShell() {
-  const { page, role, state } = useApp();
+  const { page, role, state, roleLoginSession } = useApp();
 
   useEffect(() => {
     window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
   }, [page, role, state.activeProfileId]);
+
+  if (state.roleLoginLocked && !roleLoginSession) {
+    return <RoleLoginScreen />;
+  }
 
   return (
     <div className="min-h-screen bg-[#F4F6FA]">

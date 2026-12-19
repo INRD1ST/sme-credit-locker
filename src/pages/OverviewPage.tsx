@@ -1,4 +1,4 @@
-import type { ComponentType } from 'react';
+import { useState, type ComponentType } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -8,15 +8,23 @@ import {
   Clock,
   Download,
   FileText,
+  Flag,
   Landmark,
   Lock,
+  MessageSquarePlus,
+  Package,
   PiggyBank,
   Receipt,
   ShieldCheck,
   Sparkles,
+  Umbrella,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { CORE_DOC_CATEGORIES, getLender, getScope } from '../data/catalog';
+import { CORE_DOC_CATEGORIES, REGISTRY_DOC_CATEGORIES, getLender, getScope } from '../data/catalog';
+import { COVER_TYPE_SHORT } from '../data/insurance';
+import { evaluateInsurance, getInsuranceSummary } from '../lib/insurance';
+import { activeRegistryRejection, rejectionFixInstruction } from '../lib/registry';
+import { computeStockDP } from '../lib/stock';
 import {
   formatCountdown,
   formatDate,
@@ -28,6 +36,7 @@ import {
   getDaysUntil,
   getFinancialYearLabel,
   getGreeting,
+  relativeTime,
 } from '../lib/format';
 import type { PageId, RedFlag } from '../types';
 import { CashflowChart } from '../components/CashflowChart';
@@ -65,9 +74,25 @@ export function OverviewPage() {
     openExport,
     openConsentComposer,
     previewAsLender,
+    resolveClarification,
   } = useApp();
+  const [resolvingQueryId, setResolvingQueryId] = useState<string | null>(null);
   const { metrics, score, exposure, offers, redFlags, compliance, taxSummary } = analytics;
   const fin = profile.financials;
+  const openQueries = [...profile.clarifications]
+    .filter((item) => item.status === 'open')
+    .sort((a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime());
+  const rejectedCollateral = profile.docs.filter(
+    (doc) => REGISTRY_DOC_CATEGORIES.includes(doc.category) && activeRegistryRejection(doc),
+  );
+  const handleResolveQuery = async (clarificationId: string) => {
+    setResolvingQueryId(clarificationId);
+    try {
+      await resolveClarification(profile.id, clarificationId);
+    } finally {
+      setResolvingQueryId(null);
+    }
+  };
 
   const activeConsents = profile.consents
     .filter((consent) => getConsentStatus(consent, now) === 'active')
@@ -85,6 +110,18 @@ export function OverviewPage() {
 
   const topFlag = redFlags[0];
   const topOffer = offers[0];
+  const stockDP = computeStockDP(profile.stockStatement, now);
+  const insuranceEvaluation = evaluateInsurance(profile, now);
+  const insuranceSummary = getInsuranceSummary(insuranceEvaluation);
+  const stockTone: 'emerald' | 'amber' | 'red' =
+    stockDP.staleness === 'stale' ? 'red' : stockDP.staleness === 'approaching' ? 'amber' : 'emerald';
+  const stockTitle =
+    stockDP.staleness === 'fresh'
+      ? 'Stock statement fresh'
+      : stockDP.staleness === 'approaching'
+        ? 'Approaching 90-day IRACP limit'
+        : 'Stock statement stale — refresh needed';
+  const insuranceTone: 'emerald' | 'amber' | 'red' | 'slate' = insuranceSummary.tone;
 
   const actions: ActionItem[] = [];
   if (redFlags.length > 0) {
@@ -340,6 +377,185 @@ export function OverviewPage() {
             Review matched offers
             <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
           </Button>
+        </div>
+      )}
+
+      {/* Covenant strip: Stock Statement & Insurance / Bank Clause */}
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <button
+          type="button"
+          onClick={() => navigate('stock-dp')}
+          className="card group flex items-center gap-3.5 p-4 text-left transition duration-200 hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-lift"
+        >
+          <span
+            className={cn(
+              'flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl',
+              stockTone === 'emerald'
+                ? 'bg-emerald-50 text-emerald-700'
+                : stockTone === 'amber'
+                  ? 'bg-amber-50 text-amber-700'
+                  : 'bg-red-50 text-red-700',
+            )}
+          >
+            <Package className="h-5 w-5" aria-hidden="true" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="flex flex-wrap items-center gap-2">
+              <span className="text-[10px] font-extrabold uppercase tracking-[0.11em] text-slate-400">Stock Statement Status</span>
+              <Badge tone={stockTone} dot>
+                {stockDP.staleness === 'fresh' ? 'Fresh' : stockDP.staleness === 'approaching' ? 'Approaching' : 'Stale'}
+              </Badge>
+            </span>
+            <span className="mt-1 block truncate text-[13.5px] font-extrabold text-navy-950">{stockTitle}</span>
+            <span className="mt-0.5 block truncate text-[11.5px] font-medium text-slate-500">
+              Final Drawing Power {formatLakhs(stockDP.finalDrawingPower)} · {stockDP.statementAgeDays} days old ·{' '}
+              {stockDP.staleness === 'stale' ? 'exceeds 90-day RBI IRACP norm' : `${stockDP.daysToStale} days to 90-day RBI IRACP limit`}
+            </span>
+          </span>
+          <span className="flex shrink-0 flex-col items-end gap-1.5">
+            <ArrowUpRight className="h-4 w-4 text-slate-400 transition group-hover:text-navy-900" aria-hidden="true" />
+            <span className="hidden text-[10.5px] font-bold text-navy-700 sm:inline">Open Stock &amp; DP</span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => navigate('insurance')}
+          className="card group flex items-center gap-3.5 p-4 text-left transition duration-200 hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-lift"
+        >
+          <span
+            className={cn(
+              'flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl',
+              insuranceTone === 'emerald'
+                ? 'bg-emerald-50 text-emerald-700'
+                : insuranceTone === 'amber'
+                  ? 'bg-amber-50 text-amber-700'
+                  : insuranceTone === 'red'
+                    ? 'bg-red-50 text-red-700'
+                    : 'bg-slate-100 text-slate-500',
+            )}
+          >
+            <Umbrella className="h-5 w-5" aria-hidden="true" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="flex flex-wrap items-center gap-2">
+              <span className="text-[10px] font-extrabold uppercase tracking-[0.11em] text-slate-400">Insurance &amp; Bank Clause Status</span>
+              <Badge tone={insuranceTone} dot>
+                {insuranceSummary.label}
+              </Badge>
+            </span>
+            <span className="mt-1 block truncate text-[13.5px] font-extrabold text-navy-950">
+              {COVER_TYPE_SHORT[insuranceEvaluation.requirement.coverType]} · Loss Payee: {insuranceEvaluation.requirement.hypothecationBankName}
+              {insuranceEvaluation.policy ? ` · ${insuranceEvaluation.policy.insurerName}` : ' · no policy on file'}
+            </span>
+            <span className="mt-0.5 block truncate text-[11.5px] font-medium text-slate-500">
+              {insuranceEvaluation.policy
+                ? `Sum insured ${formatLakhs(insuranceEvaluation.policy.sumInsuredLakhs)} vs live stock ${formatLakhs(insuranceEvaluation.stockValueLakhs)} · ${insuranceSummary.detail}`
+                : insuranceSummary.detail}
+            </span>
+          </span>
+          <span className="flex shrink-0 flex-col items-end gap-1.5">
+            <ArrowUpRight className="h-4 w-4 text-slate-400 transition group-hover:text-navy-900" aria-hidden="true" />
+            <span className="hidden text-[10.5px] font-bold text-navy-700 sm:inline">Open Insurance</span>
+          </span>
+        </button>
+      </div>
+
+      {/* Clarification requests from CA / Bank + rejected collateral alerts */}
+      {(openQueries.length > 0 || rejectedCollateral.length > 0) && (
+        <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+          {openQueries.length > 0 && (
+            <section className="card overflow-hidden border-amber-200">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-100 bg-amber-50/70 px-4 py-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-white">
+                    <MessageSquarePlus className="h-4 w-4" aria-hidden="true" />
+                  </span>
+                  <div>
+                    <h3 className="text-[13.5px] font-extrabold tracking-tight text-navy-950">Clarification Requests — action needed</h3>
+                    <p className="mt-0.5 text-[10.5px] font-medium text-amber-900/80">
+                      Pushed from your CA Workbench or Bank BRE Partner. {profile.clarifications.some((q) => q.source === 'ca' && q.status === 'open') ? 'Your CA file is on hold until resolved.' : 'Respond via Contact Desk.'}
+                    </p>
+                  </div>
+                </div>
+                <Badge tone="amber" dot>{openQueries.length} open</Badge>
+              </div>
+              <div className="divide-y divide-slate-100">
+                {openQueries.slice(0, 3).map((query) => (
+                  <article key={query.id} className="px-4 py-3.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge tone={query.source === 'ca' ? 'violet' : 'sky'}>
+                        {query.source === 'ca' ? 'CA' : 'Bank / BRE'}
+                      </Badge>
+                      <Badge tone="amber">{query.category.replace(/_/g, ' ')}</Badge>
+                      <span className="text-[10px] font-medium text-slate-400">
+                        {relativeTime(query.requestedAt, now)}
+                      </span>
+                    </div>
+                    <p className="mt-1.5 text-[12px] font-extrabold text-navy-950">{query.subject}</p>
+                    <p className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-slate-600">{query.detail}</p>
+                    <p className="mt-1 text-[10px] font-semibold text-slate-400">
+                      From {query.requestedBy} · {query.organization}
+                    </p>
+                    <div className="mt-2.5 flex flex-wrap gap-2">
+                      <Button variant="secondary" size="sm" onClick={() => navigate('contact-desk')}>
+                        Open Contact Desk
+                      </Button>
+                      <Button
+                        variant="emerald"
+                        size="sm"
+                        disabled={resolvingQueryId === query.id}
+                        onClick={() => void handleResolveQuery(query.id)}
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        {resolvingQueryId === query.id ? 'Resolving…' : 'Mark Resolved'}
+                      </Button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {rejectedCollateral.length > 0 && (
+            <section className="card overflow-hidden border-red-200" role="alert">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-red-100 bg-red-50/70 px-4 py-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-red-600 text-white">
+                    <Flag className="h-4 w-4" aria-hidden="true" />
+                  </span>
+                  <div>
+                    <h3 className="text-[13.5px] font-extrabold tracking-tight text-red-950">Registry rejected collateral — fix required</h3>
+                    <p className="mt-0.5 text-[10.5px] font-medium text-red-900/80">
+                      The Government / Registry Verifier flagged records in your Offline Collateral vault.
+                    </p>
+                  </div>
+                </div>
+                <Badge tone="red" dot>{rejectedCollateral.length} rejected</Badge>
+              </div>
+              <div className="divide-y divide-slate-100">
+                {rejectedCollateral.slice(0, 3).map((doc) => (
+                  <article key={doc.id} className="px-4 py-3.5">
+                    <p className="text-[12px] font-extrabold text-red-950">
+                      {doc.category} — {doc.govRejectionReason ?? 'Flagged'}
+                    </p>
+                    <p className="mt-0.5 truncate text-[10.5px] font-medium text-slate-500">{doc.name}</p>
+                    {doc.govRejectionNote && (
+                      <p className="mt-1 text-[11px] leading-relaxed text-red-900">Verifier note: “{doc.govRejectionNote}”</p>
+                    )}
+                    <p className="mt-1.5 text-[11px] font-semibold leading-relaxed text-red-900">
+                      Fix: {rejectionFixInstruction(doc.govRejectionCode)}
+                    </p>
+                  </article>
+                ))}
+              </div>
+              <div className="border-t border-slate-100 px-4 py-3">
+                <Button variant="danger" size="sm" onClick={() => navigate('collateral')}>
+                  Open Offline Collateral &amp; re-upload
+                </Button>
+              </div>
+            </section>
+          )}
         </div>
       )}
 

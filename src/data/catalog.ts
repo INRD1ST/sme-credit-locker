@@ -6,7 +6,7 @@ import type {
   ProfileId,
 } from '../types';
 
-export const STATE_VERSION = 2;
+export const STATE_VERSION = 4;
 export const STORAGE_KEY = 'sme_credit_locker_state_v1';
 export const SETTINGS_KEY = 'sme_credit_locker_settings_v1';
 export const SESSION_KEY = 'sme_credit_locker_session_key_v1';
@@ -38,6 +38,7 @@ export const VERIFIER_CREDENTIALS: Record<string, { node: string; officer: strin
 };
 
 export const ITR_JSON_CATEGORY: DocCategory = 'ITR JSON';
+export const INSURANCE_DOC_CATEGORY: DocCategory = 'Insurance Policy';
 
 export const DOC_CATEGORIES: DocCategory[] = [
   'GSTR-1',
@@ -66,6 +67,7 @@ export const REGISTRY_DOC_CATEGORIES: DocCategory[] = [
 export const ALL_DOC_CATEGORIES: DocCategory[] = [
   ...DOC_CATEGORIES,
   ITR_JSON_CATEGORY,
+  INSURANCE_DOC_CATEGORY,
   ...OFFLINE_COLLATERAL_CATEGORIES,
 ];
 
@@ -186,6 +188,15 @@ export const CONSENT_SCOPES: ConsentScopeDefinition[] = [
       'AI-structured stock statement, drawing power, margins, eligible receivables and RBI IRACP freshness.',
     categories: [],
   },
+  {
+    id: 'insurance',
+    label: 'Insurance & Bank Hypothecation',
+    shortLabel: 'Insurance',
+    description:
+      'Active policy schedule, sum insured vs live stock, renewal status, add-ons and Bank Hypothecation / Loss Payee clause.',
+    categories: ['Insurance Policy'],
+    sensitive: true,
+  },
 ];
 
 export function getScope(id: ConsentScopeId): ConsentScopeDefinition {
@@ -211,6 +222,8 @@ export function categoryToScope(category: DocCategory): ConsentScopeId {
     case 'Shop / Municipal Trade License':
     case 'Asset & Liability Statement':
       return 'collateral';
+    case 'Insurance Policy':
+      return 'insurance';
   }
 }
 

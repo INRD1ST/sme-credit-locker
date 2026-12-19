@@ -63,7 +63,7 @@ interface Artefact {
 
 export function AAConnectModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { profile, linkBankAccounts } = useApp();
-  const availableAccounts = AVAILABLE_AA_ACCOUNTS[profile.id];
+  const availableAccounts = AVAILABLE_AA_ACCOUNTS[profile.id] ?? [];
   const linkedIds = useMemo(() => new Set(profile.bankAccounts.map((account) => account.id)), [profile.bankAccounts]);
   const unlinkedAccounts = useMemo(
     () => availableAccounts.filter((account) => !linkedIds.has(account.id)),

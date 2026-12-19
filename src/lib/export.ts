@@ -1,7 +1,9 @@
 import { OFFLINE_COLLATERAL_CATEGORIES, SOURCE_LABELS } from '../data/catalog';
+import { COVER_TYPE_LABELS } from '../data/insurance';
 import type { Profile, ProfileAnalytics } from '../types';
 import { sha256Hex } from './crypto';
 import { BRAND_MARK_SVG, downloadJson, downloadText, printHtmlDocument, wrapPrintDocument } from './files';
+import { evaluateInsurance, getInsuranceSummary } from './insurance';
 import { computeStockDP } from './stock';
 import {
   escapeHtml,
@@ -26,6 +28,7 @@ export interface CreditPack {
   itrJson: Record<string, unknown> | null;
   assetLiability: Record<string, unknown>;
   stockStatement: Record<string, unknown>;
+  insurance: Record<string, unknown>;
   caCertification: Record<string, unknown> | null;
   documents: Array<Record<string, unknown>>;
   bankAccounts: Array<Record<string, unknown>>;
@@ -53,6 +56,8 @@ export async function buildCreditPack(
   now: Date,
 ): Promise<CreditPackResult> {
   const stockDP = computeStockDP(profile.stockStatement, now);
+  const insuranceEvaluation = evaluateInsurance(profile, now);
+  const insuranceSummary = getInsuranceSummary(insuranceEvaluation);
   const totalAssets = Math.round(
     profile.assetLiability.filter((item) => item.type === 'asset').reduce((total, item) => total + item.value, 0) * 100,
   ) / 100;
@@ -97,6 +102,27 @@ export async function buildCreditPack(
     stockStatement: {
       ...profile.stockStatement,
       drawingPower: stockDP,
+    },
+    insurance: {
+      requirement: { ...insuranceEvaluation.requirement },
+      requiredClauseText: insuranceEvaluation.requiredClauseText,
+      policy: insuranceEvaluation.policy ? { ...insuranceEvaluation.policy } : null,
+      policyStatus: insuranceEvaluation.policyStatus,
+      clauseStatus: insuranceEvaluation.clauseStatus,
+      clauseMessage: insuranceEvaluation.clauseMessage,
+      coverageStatus: insuranceEvaluation.coverageStatus,
+      bsusWaiverApplied: insuranceEvaluation.bsusWaiverApplied,
+      shortfallPct: insuranceEvaluation.shortfallPct,
+      shortfallLakhs: insuranceEvaluation.shortfallLakhs,
+      underinsuranceMessage: insuranceEvaluation.underinsuranceMessage,
+      stockValueLakhs: insuranceEvaluation.stockValueLakhs,
+      fixedAssetsLakhs: insuranceEvaluation.fixedAssetsLakhs,
+      insurableAssetsLakhs: insuranceEvaluation.insurableAssetsLakhs,
+      recommendedCoverType: insuranceEvaluation.recommendedCoverType,
+      daysToRenewal: insuranceEvaluation.daysToRenewal,
+      missingAddons: insuranceEvaluation.missingAddons,
+      requirementAligned: insuranceEvaluation.requirementAligned,
+      summary: insuranceSummary,
     },
     caCertification: profile.caCertification ? { ...profile.caCertification } : null,
     documents: profile.docs.map((doc) => ({
@@ -192,6 +218,28 @@ export function buildCreditPackBodyHtml(
   ) / 100;
   const alNetWorth = Math.round((totalAssets - totalLiabilities) * 100) / 100;
   const offlineDocs = profile.docs.filter((doc) => OFFLINE_COLLATERAL_CATEGORIES.includes(doc.category));
+  const insuranceEval = evaluateInsurance(profile, now);
+  const insuranceSummary = getInsuranceSummary(insuranceEval);
+  const insurancePolicy = insuranceEval.policy;
+  const insuranceRequirement = insuranceEval.requirement;
+  const clausePill =
+    insuranceEval.clauseStatus === 'active'
+      ? 'pill-green'
+      : insuranceEval.clauseStatus === 'needs_update'
+        ? 'pill-amber'
+        : 'pill-red';
+  const coveragePill =
+    insuranceEval.coverageStatus === 'adequate'
+      ? 'pill-green'
+      : insuranceEval.coverageStatus === 'minor_underinsurance'
+        ? 'pill-amber'
+        : 'pill-red';
+  const policyStatusPill =
+    insuranceEval.policyStatus === 'active'
+      ? 'pill-green'
+      : insuranceEval.policyStatus === 'renewal_due'
+        ? 'pill-amber'
+        : 'pill-red';
 
   const stockItemsHtml = profile.stockStatement.items
     .map((item) => {
@@ -414,7 +462,44 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section keep">
-        <h2>5. ITR JSON, offline collateral, A&amp;L net worth &amp; CA UDIN</h2>
+        <h2>5. Insurance, Bank Hypothecation Clause &amp; sum-insured vs live stock</h2>
+        <div class="eq">
+          <div class="item"><div class="lbl">Bank-insisted cover</div><div class="val">${escapeHtml(insuranceRequirement.coverType)}</div><div class="muted">${escapeHtml(COVER_TYPE_LABELS[insuranceRequirement.coverType])}</div></div>
+          <div class="item"><div class="lbl">Loss Payee / hypothecation bank</div><div class="val" style="font-size:13px;">${escapeHtml(insuranceRequirement.hypothecationBankName)}</div><div class="muted">Required add-ons: ${escapeHtml(insuranceRequirement.addons.length > 0 ? insuranceRequirement.addons.join(', ') : 'None')}</div></div>
+          <div class="item"><div class="lbl">Live stock value</div><div class="val">${formatLakhs(insuranceEval.stockValueLakhs)}</div><div class="muted">Insurable assets ${formatLakhs(insuranceEval.insurableAssetsLakhs)} incl. fixed assets ${formatLakhs(insuranceEval.fixedAssetsLakhs)}</div></div>
+          <div class="item net"><div class="lbl">Insurance &amp; Bank Clause status</div><div class="val" style="font-size:13px;">${escapeHtml(insuranceSummary.label)}</div><div style="color:#b9c9dd;font-size:10px;">${escapeHtml(insuranceSummary.detail)}</div></div>
+        </div>
+        <div class="grid">
+          <div class="kv"><div class="k">Bank-insisted requirement</div><div class="v">${escapeHtml(COVER_TYPE_LABELS[insuranceRequirement.coverType])} · ${escapeHtml(insuranceRequirement.loanFacility)}</div></div>
+          <div class="kv"><div class="k">Verified policy</div><div class="v">${
+            insurancePolicy
+              ? `<span class="pill ${policyStatusPill}">${escapeHtml(insuranceEval.policyStatus.replace(/_/g, ' '))}</span> ${escapeHtml(insurancePolicy.insurerName)} · ${escapeHtml(insurancePolicy.coverType)} · Policy <span class="mono">${escapeHtml(insurancePolicy.policyNumber)}</span> (${escapeHtml(insurancePolicy.source === 'marketplace' ? 'sme.bom.ae marketplace' : 'uploaded policy')})`
+              : '<span class="pill pill-amber">No active policy</span> — policy not yet placed'
+          }</div></div>
+          <div class="kv"><div class="k">Sum insured / annual premium / renewal</div><div class="v">${
+            insurancePolicy
+              ? `${formatLakhs(insurancePolicy.sumInsuredLakhs)} / ₹${formatNumberIN(insurancePolicy.annualPremiumRupees, 0)} / ${escapeHtml(formatDate(insurancePolicy.renewalDate))} (${insuranceEval.policyStatus === 'expired' ? 'expired' : `${insuranceEval.daysToRenewal} day(s) left`})`
+              : '—'
+          }</div></div>
+          <div class="kv"><div class="k">Coverage vs live stock</div><div class="v"><span class="pill ${coveragePill}">${escapeHtml(insuranceEval.coverageStatus === 'adequate' ? 'Adequate' : insuranceEval.coverageStatus === 'minor_underinsurance' ? 'Minor underinsurance — BSUS 15% waiver' : insuranceEval.coverageStatus === 'underinsured' ? 'Underinsured' : 'No policy')}</span>${insuranceEval.shortfallPct > 0 ? ` · shortfall ${formatNumberIN(insuranceEval.shortfallPct, 1)}% (${formatLakhs(insuranceEval.shortfallLakhs)})` : ''}</div></div>
+          <div class="kv"><div class="k">Bank Hypothecation Clause (Loss Payee)</div><div class="v"><span class="pill ${clausePill}">${escapeHtml(insuranceEval.clauseStatus === 'active' ? 'Clause active' : insuranceEval.clauseStatus === 'needs_update' ? 'Update required' : 'Clause missing')}</span> ${escapeHtml(insuranceEval.clauseMessage)}</div></div>
+          <div class="kv"><div class="k">Add-ons on policy</div><div class="v">${
+            insurancePolicy
+              ? `${escapeHtml(insurancePolicy.addons.length > 0 ? insurancePolicy.addons.join(', ') : 'None')}${insuranceEval.missingAddons.length > 0 ? ` · <span class="pill pill-amber">Missing: ${escapeHtml(insuranceEval.missingAddons.join(', '))}</span>` : ''}`
+              : '—'
+          }</div></div>
+        </div>
+        <p class="muted" style="margin-top:8px;">${escapeHtml(insuranceEval.underinsuranceMessage)} BSUS waives minor underinsurance only up to 15%; BLUS has no such waiver. Live stock value is drawn from the Stock &amp; DP Builder statement above.</p>
+        ${
+          insurancePolicy
+            ? `<p class="muted" style="margin-top:8px;font-size:10px;">Policy SHA-256 verification hash: <span class="hash">${escapeHtml(insurancePolicy.verificationHash)}</span></p>
+        <p style="margin:8px 0 0;font-size:10.5px;white-space:pre-wrap;"><strong>Bank Hypothecation Clause (Loss Payee) recorded on the policy:</strong><br/>${escapeHtml(insurancePolicy.hypothecation.text)}</p>`
+            : `<p style="margin:8px 0 0;font-size:10.5px;white-space:pre-wrap;"><strong>Required Bank Hypothecation Clause (Loss Payee):</strong><br/>${escapeHtml(insuranceEval.requiredClauseText)}</p>`
+        }
+      </div>
+
+      <div class="section keep">
+        <h2>6. ITR JSON, offline collateral, A&amp;L net worth &amp; CA UDIN</h2>
         <div class="grid">
           <div class="kv"><div class="k">ITR JSON — assessment year / form</div><div class="v">${profile.itrJson ? `${escapeHtml(profile.itrJson.assessmentYear)} · ${escapeHtml(profile.itrJson.form)}` : 'Not parsed'}</div></div>
           <div class="kv"><div class="k">ITR — gross turnover / net profit / tax paid</div><div class="v">${profile.itrJson ? `${formatLakhs(profile.itrJson.grossTurnover)} / ${formatLakhs(profile.itrJson.netProfit)} / ${formatLakhs(profile.itrJson.taxPaid)}` : '—'}</div></div>
@@ -435,7 +520,7 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section">
-        <h2>6. Loan Rejection Shield — red flags &amp; fixes</h2>
+        <h2>7. Loan Rejection Shield — red flags &amp; fixes</h2>
         <table>
           <thead><tr><th style="width:78px;">Severity</th><th>Finding and recommended fix</th></tr></thead>
           <tbody>${flagsHtml}</tbody>
@@ -443,7 +528,7 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section keep">
-        <h2>7. Matched bank &amp; NBFC offers (indicative)</h2>
+        <h2>8. Matched bank &amp; NBFC offers (indicative)</h2>
         <table>
           <thead><tr><th>Lender / product</th><th class="num">Max limit</th><th class="num">Rate band</th><th class="num">Est. approval</th></tr></thead>
           <tbody>${offersHtml}</tbody>
@@ -451,7 +536,7 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section keep">
-        <h2>8. Tax &amp; compliance snapshot</h2>
+        <h2>9. Tax &amp; compliance snapshot</h2>
         <div class="grid">
           <div class="kv"><div class="k">GST period</div><div class="v">${escapeHtml(taxSummary.periodLabel)}</div></div>
           <div class="kv"><div class="k">Taxable turnover (GSTR-3B)</div><div class="v">${formatLakhs(taxSummary.taxableTurnover)}</div></div>
@@ -475,7 +560,7 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section">
-        <h2>9. Document vault &amp; SHA-256 verification</h2>
+        <h2>10. Document vault &amp; SHA-256 verification</h2>
         <table>
           <thead><tr><th>Document</th><th>Status</th><th style="width:34%;">SHA-256 fingerprint</th></tr></thead>
           <tbody>${docsHtml}</tbody>
@@ -483,7 +568,7 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section">
-        <h2>10. Consent grants &amp; access tokens</h2>
+        <h2>11. Consent grants &amp; access tokens</h2>
         <table>
           <thead><tr><th>Lender / scopes</th><th>Status</th><th>Expiry</th><th style="width:34%;">Access token (SHA-256)</th></tr></thead>
           <tbody>${consentsHtml}</tbody>
@@ -491,7 +576,7 @@ export function buildCreditPackBodyHtml(
       </div>
 
       <div class="section">
-        <h2>11. Recent audit trail (append-only)</h2>
+        <h2>12. Recent audit trail (append-only)</h2>
         <table>
           <thead><tr><th>Timestamp / actor</th><th>Event</th><th>Token</th></tr></thead>
           <tbody>${auditHtml}</tbody>

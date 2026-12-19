@@ -11,6 +11,7 @@ import {
 } from 'react';
 import { Loader2, ShieldCheck } from 'lucide-react';
 import {
+  BRE_OFFICER_CREDENTIALS,
   CA_MEMBERSHIP_NO,
   CONSENT_SCOPES,
   DOC_CATEGORIES,
@@ -18,16 +19,23 @@ import {
   SESSION_KEY,
   SETTINGS_KEY,
   STORAGE_KEY,
+  VERIFIER_CREDENTIALS,
   getLender,
   getScope,
 } from '../data/catalog';
+import { BANK_RM_CONTACTS, COVER_TYPE_SHORT, getInsurancePlan, type InsurancePlan } from '../data/insurance';
 import { ROLE_HOME_PAGE, isPageAllowed } from '../data/roles';
 import { getLenderAccess } from '../lib/access';
+import { buildBankCertificate, generateSimulatedUdin, getBankCertificateDefinition } from '../lib/ca';
+import { buildBlankBusinessProfile, type BlankBusinessInput } from '../lib/blankProfile';
+import { buildPolicyFromPlan } from '../lib/insurance';
+import { getRejectionOption } from '../lib/registry';
 import { createPaymentReceipt, type CaBrief, type PaymentReceipt } from '../lib/compliance';
 import { randomHex, sha256Hex, stableStringify } from '../lib/crypto';
-import { deleteFileBlob } from '../lib/files';
+import { base64ToBlob, blobToBase64, deleteFileBlob, downloadJson, getFileBlob, saveFileBlob } from '../lib/files';
 import { computeAnalytics } from '../lib/finance';
 import { checkAnalyzeProxy } from '../lib/fireworks';
+import { validateGstin } from '../lib/indiaVerify';
 import {
   expiryFromOption,
   expiryOptionLabel,
@@ -45,17 +53,31 @@ import type {
   AuditActor,
   AuditEvent,
   BankAccount,
+  BreDecisionType,
+  BreSanctionDecision,
+  CaBankCertificate,
+  CaBankCertificateType,
   CaCertification,
+  CersaiStepId,
+  ClarificationCategory,
+  ClarificationRequest,
+  ClarificationSource,
   ConsentExpiryOption,
   ConsentGrant,
   ConsentScopeId,
+  ContactActivity,
+  ContactChannel,
   Financials,
+  InsurancePolicy,
+  InsuranceRequirement,
   ItrJsonSummary,
   PageId,
   PaymentMode,
   Profile,
   ProfileId,
+  RegistryRejectionCode,
   Role,
+  StatutoryChecklistId,
   StockStatement,
   ToastItem,
   VaultDocument,
@@ -82,6 +104,38 @@ export interface FinancialUpdateMeta {
   detail: string;
 }
 
+export interface ContactMessageInput {
+  channel: ContactChannel;
+  recipientName: string;
+  recipientEmail: string;
+  organization: string;
+  subject: string;
+  body: string;
+}
+
+export type CreateBusinessInput = Omit<BlankBusinessInput, 'id' | 'now'>;
+
+export interface RaiseClarificationInput {
+  source: ClarificationSource;
+  category: ClarificationCategory;
+  subject: string;
+  detail: string;
+}
+
+export interface RecordBreDecisionInput {
+  decision: BreDecisionType;
+  amountLakhs?: number;
+  notes: string;
+  querySubject?: string;
+  queryDetail?: string;
+}
+
+export interface RoleLoginInput {
+  role: Role;
+  identifier: string;
+  otp?: string;
+}
+
 interface AppContextValue {
   state: AppState;
   profile: Profile;
@@ -97,8 +151,16 @@ interface AppContextValue {
   consentPrefillLender: string | null;
   proxyAvailable: boolean;
   toasts: ToastItem[];
+  roleLoginSession: Role | null;
   navigate: (page: PageId) => void;
   setRole: (role: Role) => void;
+  setRoleLoginLocked: (locked: boolean) => void;
+  requestSmeLoginOtp: (gstin: string) => Promise<{ ok: boolean; error?: string; otp?: string; profileName?: string }>;
+  loginWithRole: (input: RoleLoginInput) => Promise<{ ok: boolean; error?: string }>;
+  logoutRole: () => void;
+  createBusiness: (input: CreateBusinessInput) => Promise<Profile>;
+  downloadVaultBackup: () => Promise<{ ok: boolean; error?: string; fileName?: string }>;
+  restoreVaultBackup: (jsonText: string) => Promise<{ ok: boolean; error?: string; profiles?: number }>;
   switchProfile: (profileId: ProfileId) => void;
   switchLender: (lenderId: string) => void;
   previewAsLender: (lenderId: string) => void;
@@ -117,8 +179,27 @@ interface AppContextValue {
   applyItrJson: (summary: ItrJsonSummary, doc: VaultDocument, patch: Partial<Financials>) => Promise<void>;
   updateAssetLiability: (items: AssetLiabilityItem[]) => void;
   updateStockStatement: (statement: StockStatement) => void;
+  updateInsuranceRequirement: (
+    patch: Partial<Pick<InsuranceRequirement, 'coverType' | 'hypothecationBankName' | 'addons' | 'loanFacility'>>,
+  ) => Promise<void>;
+  activateInsurancePlan: (plan: InsurancePlan, sumInsuredLakhs: number) => Promise<InsurancePolicy>;
+  saveUploadedInsurancePolicy: (policy: InsurancePolicy, doc: VaultDocument) => Promise<void>;
+  toggleInsurancePlanPublished: (planId: string, published: boolean) => void;
+  sendContactMessage: (input: ContactMessageInput) => Promise<ContactActivity>;
+  raiseClarification: (profileId: ProfileId, input: RaiseClarificationInput) => Promise<ClarificationRequest>;
+  resolveClarification: (profileId: ProfileId, clarificationId: string) => Promise<void>;
   certifyFinancials: (profileId: ProfileId) => Promise<CaCertification>;
+  certifyBankCertificate: (profileId: ProfileId, type: CaBankCertificateType) => Promise<CaBankCertificate>;
+  toggleStatutoryChecklist: (profileId: ProfileId, itemId: StatutoryChecklistId, done: boolean) => Promise<void>;
+  recordBreDecision: (profileId: ProfileId, input: RecordBreDecisionInput) => Promise<BreSanctionDecision>;
+  updateCersaiReadiness: (profileId: ProfileId, step: CersaiStepId, value: boolean) => Promise<void>;
   stampRegistryVerification: (profileId: ProfileId, docId: string) => Promise<{ registryRef: string; stampHash: string } | null>;
+  rejectRegistryVerification: (
+    profileId: ProfileId,
+    docId: string,
+    code: RegistryRejectionCode,
+    note?: string,
+  ) => Promise<void>;
   updateBusinessProfile: (
     patch: Partial<Pick<Profile, 'gstin' | 'pan' | 'addressLine' | 'city' | 'state' | 'pincode'>>,
   ) => void;
@@ -226,6 +307,12 @@ function LoadedAppProvider({ initial, children }: { initial: BootPayload; childr
   const [consentPrefillLender, setConsentPrefillLender] = useState<string | null>(null);
   const [proxyAvailable, setProxyAvailable] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [roleLoginSession, setRoleLoginSession] = useState<Role | null>(null);
+  const [smeOtpChallenge, setSmeOtpChallenge] = useState<{
+    gstin: string;
+    profileId: ProfileId;
+    otp: string;
+  } | null>(null);
   const quotaWarned = useRef(false);
 
   const profile = state.profiles[state.activeProfileId];
@@ -540,18 +627,368 @@ function LoadedAppProvider({ initial, children }: { initial: BootPayload; childr
     );
   }, [toast, proxyAvailable]);
 
+  /* ------------------ production auth preview / demo mode ------------------ */
+  const setRoleLoginLocked = useCallback(
+    (locked: boolean) => {
+      setState((prev) => ({ ...prev, roleLoginLocked: locked }));
+      setRoleLoginSession(null);
+      setSmeOtpChallenge(null);
+      setSidebarOpen(false);
+      setConsentComposerOpen(false);
+      setConsentPrefillLender(null);
+      setSettingsOpen(false);
+      setExportOpen(false);
+      toast(
+        locked
+          ? 'Production auth preview enabled — sign in through the role login screen.'
+          : 'Demo mode restored — the 1-click 4-role switcher is active.',
+        locked ? 'info' : 'success',
+      );
+    },
+    [toast],
+  );
+
+  const requestSmeLoginOtp = useCallback(
+    async (gstinInput: string): Promise<{ ok: boolean; error?: string; otp?: string; profileName?: string }> => {
+      const normalized = gstinInput.trim().toUpperCase().replace(/\s+/g, '');
+      const check = validateGstin(normalized);
+      if (!check.valid) {
+        return { ok: false, error: check.reasons[0] ?? 'Enter a valid 15-character GSTIN with a valid Mod-36 checksum.' };
+      }
+      const match = Object.values(state.profiles).find(
+        (item) => item.gstin.toUpperCase() === normalized,
+      );
+      if (!match) {
+        return {
+          ok: false,
+          error: 'No Credit Locker found for this GSTIN in this browser. Create a business in Demo Mode or check the GSTIN.',
+        };
+      }
+      const otp = String(100000 + Math.floor(Math.random() * 900000));
+      setSmeOtpChallenge({ gstin: normalized, profileId: match.id, otp });
+      return { ok: true, otp, profileName: match.name };
+    },
+    [state.profiles],
+  );
+
+  const loginWithRole = useCallback(
+    async (input: RoleLoginInput): Promise<{ ok: boolean; error?: string }> => {
+      const normalized = input.identifier.trim().toUpperCase().replace(/\s+/g, '');
+      const nowDate = new Date();
+      if (input.role === 'sme') {
+        if (!smeOtpChallenge || smeOtpChallenge.gstin !== normalized) {
+          return { ok: false, error: 'Request a fresh OTP for this GSTIN first.' };
+        }
+        if (!input.otp || input.otp.trim() !== smeOtpChallenge.otp) {
+          return { ok: false, error: 'Incorrect OTP. Enter the 6-digit sandbox OTP shown on screen.' };
+        }
+        const target = state.profiles[smeOtpChallenge.profileId];
+        if (!target) return { ok: false, error: 'This business profile no longer exists.' };
+        setState((prev) => ({ ...prev, activeProfileId: target.id }));
+        setRoleState('sme');
+        setPage('overview');
+        setRoleLoginSession('sme');
+        setSmeOtpChallenge(null);
+        setSidebarOpen(false);
+        toast(`Signed in as SME Owner — ${target.name}.`, 'success');
+        return { ok: true };
+      }
+      if (input.role === 'ca') {
+        const mrn = normalized.replace(/[^0-9]/g, '');
+        if (mrn !== CA_MEMBERSHIP_NO) {
+          return { ok: false, error: `ICAI MRN not recognised. Sandbox hint: use ${CA_MEMBERSHIP_NO}.` };
+        }
+        setRoleState('ca');
+        setPage('ca-workbench');
+        setRoleLoginSession('ca');
+        setSmeOtpChallenge(null);
+        setSidebarOpen(false);
+        toast('Signed in as Chartered Accountant — isolated CA Workbench.', 'success');
+        return { ok: true };
+      }
+      if (input.role === 'lender') {
+        const entry = Object.entries(BRE_OFFICER_CREDENTIALS).find(
+          ([, credential]) => credential.empId.toUpperCase() === normalized,
+        );
+        if (!entry) {
+          return {
+            ok: false,
+            error: 'Institutional ID not recognised. Sandbox hints: HDFC-BRE-2041 (HDFC Bank) or BAJAJ-BRE-0916 (Bajaj Finance).',
+          };
+        }
+        const [lenderId] = entry;
+        const current = state.profiles[state.activeProfileId];
+        let targetId = current?.id;
+        if (!current || !getLenderAccess(current, lenderId, nowDate).hasAccess) {
+          const candidate = Object.values(state.profiles).find((item) =>
+            getLenderAccess(item, lenderId, nowDate).hasAccess,
+          );
+          if (candidate) targetId = candidate.id;
+        }
+        setState((prev) => ({
+          ...prev,
+          activeLenderId: lenderId,
+          activeProfileId: targetId ?? prev.activeProfileId,
+        }));
+        setRoleState('lender');
+        setPage('bre-pack');
+        setRoleLoginSession('lender');
+        setSmeOtpChallenge(null);
+        setSidebarOpen(false);
+        if (targetId) {
+          const target = state.profiles[targetId];
+          const access = getLenderAccess(target, lenderId, nowDate);
+          const lender = getLender(lenderId);
+          void appendAudit(targetId, {
+            actor: 'Lender',
+            action: access.hasAccess ? 'lender_access' : 'data_room_denied',
+            detail: access.hasAccess
+              ? `${lender.name} signed in with institutional ID and opened the consent-gated BRE workspace for ${target.legalName}.`
+              : `${lender.name} signed in with institutional ID — no active consent for ${target.legalName}; access denied.`,
+            token: access.latestActive?.token,
+            lenderId,
+          });
+        }
+        toast(`Signed in as ${getLender(lenderId).name} — isolated BRE workspace.`, 'success');
+        return { ok: true };
+      }
+      const verifierEntry = Object.entries(VERIFIER_CREDENTIALS).find(
+        ([, credential]) => credential.id.toUpperCase() === normalized,
+      );
+      if (!verifierEntry) {
+        return {
+          ok: false,
+          error: 'Registry Node ID not recognised. Sandbox hints: GOV-MH-0412 (Maharashtra) or GOV-DL-0208 (Delhi).',
+        };
+      }
+      const [stateName] = verifierEntry;
+      const match =
+        Object.values(state.profiles).find((item) => item.state === stateName) ??
+        state.profiles[state.activeProfileId];
+      if (match) {
+        setState((prev) => ({ ...prev, activeProfileId: match.id }));
+      }
+      setRoleState('verifier');
+      setPage('verifier-queue');
+      setRoleLoginSession('verifier');
+      setSmeOtpChallenge(null);
+      setSidebarOpen(false);
+      toast(`Signed in as ${verifierEntry[1].node} — isolated registry verification queue.`, 'success');
+      return { ok: true };
+    },
+    [appendAudit, smeOtpChallenge, state.activeProfileId, state.profiles, toast],
+  );
+
+  const logoutRole = useCallback(() => {
+    setRoleLoginSession(null);
+    setSmeOtpChallenge(null);
+    setSidebarOpen(false);
+    setConsentComposerOpen(false);
+    setConsentPrefillLender(null);
+    toast('Signed out — return to the role login screen.', 'info');
+  }, [toast]);
+
+  /* ------------------- new business & vault backup ------------------ */
+  const createBusiness = useCallback(
+    async (input: CreateBusinessInput): Promise<Profile> => {
+      const nowDate = new Date();
+      const id = `biz_${Date.now().toString(36)}_${randomHex(3)}`;
+      const base = buildBlankBusinessProfile({ ...input, id, now: nowDate });
+      const token = await sha256Hex(
+        stableStringify({
+          id,
+          name: input.name,
+          gstin: input.gstin,
+          createdAt: nowDate.toISOString(),
+          nonce: randomHex(8),
+        }),
+      );
+      const event: AuditEvent = {
+        id: makeId('aud'),
+        timestamp: nowDate.toISOString(),
+        actor: 'SME Owner',
+        action: 'business_created',
+        detail: `Created a new Credit Locker for ${input.name} — GSTIN ${input.gstin} (PAN ${input.pan}), ${input.entityType}, ${input.city}, ${input.state}; bank ${input.bankName} (${input.ifsc}).`,
+        token,
+      };
+      const newProfile: Profile = { ...base, auditLog: [event] };
+      setState((prev) => ({
+        ...prev,
+        profiles: { ...prev.profiles, [id]: newProfile },
+        activeProfileId: id,
+      }));
+      setRoleState('sme');
+      setPage('overview');
+      setSidebarOpen(false);
+      setConsentComposerOpen(false);
+      setConsentPrefillLender(null);
+      toast(
+        `New Credit Locker created for ${input.name}. Upload documents, ITR JSON, collateral and stock to activate underwriting.`,
+        'success',
+      );
+      return newProfile;
+    },
+    [toast],
+  );
+
+  const downloadVaultBackup = useCallback(async (): Promise<{ ok: boolean; error?: string; fileName?: string }> => {
+    try {
+      const blobs: Record<string, { mimeType: string; dataBase64: string }> = {};
+      for (const item of Object.values(state.profiles)) {
+        for (const doc of item.docs) {
+          if (!doc.hasBlob) continue;
+          const blob = await getFileBlob(doc.id);
+          if (!blob) continue;
+          blobs[doc.id] = {
+            mimeType: blob.type || doc.mimeType,
+            dataBase64: await blobToBase64(blob),
+          };
+        }
+      }
+      const nowDate = new Date();
+      const stamp = `${nowDate.getFullYear()}${String(nowDate.getMonth() + 1).padStart(2, '0')}${String(nowDate.getDate()).padStart(2, '0')}-${String(nowDate.getHours()).padStart(2, '0')}${String(nowDate.getMinutes()).padStart(2, '0')}`;
+      const fileName = `SME-Credit-Locker-Vault-Backup_${stamp}.json`;
+      const payload = {
+        schema: 'sme-credit-locker.vault-backup.v1',
+        exportedAt: nowDate.toISOString(),
+        appStateVersion: state.version,
+        profiles: Object.keys(state.profiles),
+        originalFilesIncluded: Object.keys(blobs).length,
+        state,
+        blobs,
+      };
+      downloadJson(fileName, payload);
+      toast(
+        `Vault backup downloaded — ${Object.keys(state.profiles).length} business profile(s), ${Object.keys(blobs).length} original file(s).`,
+        'success',
+      );
+      return { ok: true, fileName };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'Could not create the vault backup.' };
+    }
+  }, [state, toast]);
+
+  const restoreVaultBackup = useCallback(
+    async (jsonText: string): Promise<{ ok: boolean; error?: string; profiles?: number }> => {
+      try {
+        const parsed: unknown = JSON.parse(jsonText);
+        const envelope =
+          parsed && typeof parsed === 'object' && 'state' in parsed
+            ? (parsed as { state?: unknown; blobs?: unknown })
+            : null;
+        const candidate = envelope ? envelope.state : parsed;
+        if (!isPersistedState(candidate)) {
+          return {
+            ok: false,
+            error:
+              'This backup is invalid, incomplete or from an incompatible app version. Use a .json vault backup exported from this version of SME Credit Locker.',
+          };
+        }
+        const rawBlobs =
+          envelope && envelope.blobs && typeof envelope.blobs === 'object'
+            ? (envelope.blobs as Record<string, { mimeType?: string; dataBase64?: string }>)
+            : {};
+        let restoredBlobs = 0;
+        for (const [docId, entry] of Object.entries(rawBlobs)) {
+          if (!entry || typeof entry.dataBase64 !== 'string') continue;
+          try {
+            const blob = base64ToBlob(entry.dataBase64, entry.mimeType || 'application/octet-stream');
+            if (await saveFileBlob(docId, blob)) restoredBlobs += 1;
+          } catch {
+            // skip corrupt blob entries, metadata still restores
+          }
+        }
+        const restoredAt = new Date();
+        const activeId = candidate.profiles[candidate.activeProfileId]
+          ? candidate.activeProfileId
+          : Object.keys(candidate.profiles)[0];
+        const token = await sha256Hex(
+          stableStringify({
+            profiles: Object.keys(candidate.profiles),
+            restoredAt: restoredAt.toISOString(),
+            nonce: randomHex(8),
+          }),
+        );
+        const event: AuditEvent = {
+          id: makeId('aud'),
+          timestamp: restoredAt.toISOString(),
+          actor: 'SME Owner',
+          action: 'vault_restored',
+          detail: `Restored vault backup — ${Object.keys(candidate.profiles).length} business profile(s), ${restoredBlobs} original file blob(s) restored to IndexedDB.`,
+          token,
+        };
+        const activeProfile = candidate.profiles[activeId];
+        const nextState: AppState = {
+          ...candidate,
+          activeProfileId: activeId,
+          roleLoginLocked: false,
+          profiles: {
+            ...candidate.profiles,
+            [activeId]: {
+              ...activeProfile,
+              auditLog: [...activeProfile.auditLog, event],
+            },
+          },
+        };
+        setState(nextState);
+        setRoleState('sme');
+        setPage('overview');
+        setRoleLoginSession(null);
+        setSmeOtpChallenge(null);
+        setSidebarOpen(false);
+        setSettingsOpen(false);
+        setExportOpen(false);
+        setConsentComposerOpen(false);
+        setConsentPrefillLender(null);
+        setNow(restoredAt);
+        toast(
+          `Vault restored — ${Object.keys(nextState.profiles).length} business profile(s) loaded${restoredBlobs > 0 ? ` with ${restoredBlobs} original file(s)` : ''}.`,
+          'success',
+        );
+        return { ok: true, profiles: Object.keys(nextState.profiles).length };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? `Could not restore backup: ${error.message}` : 'Could not restore backup.',
+        };
+      }
+    },
+    [toast],
+  );
+
   /* --------------------------- documents --------------------------- */
   const addUploadedDocument = useCallback(
     async (doc: VaultDocument) => {
       const profileId = state.activeProfileId;
-      updateProfile(profileId, (current) => ({ ...current, docs: [doc, ...current.docs] }));
+      const isRegistryUpload = REGISTRY_DOC_CATEGORIES.includes(doc.category);
+      updateProfile(profileId, (current) => ({
+        ...current,
+        docs: [
+          doc,
+          ...current.docs.map((item) =>
+            isRegistryUpload &&
+            item.category === doc.category &&
+            item.govRejected &&
+            !item.govRejectionResolvedByDocId
+              ? { ...item, govRejectionResolvedByDocId: doc.id }
+              : item,
+          ),
+        ],
+      }));
       await appendAudit(profileId, {
         actor: 'SME Owner',
         action: 'document_uploaded',
-        detail: `Uploaded "${doc.name}" (${doc.category}) — SHA-256 ${doc.sha256.slice(0, 16)}… verified locally.`,
+        detail: `Uploaded "${doc.name}" (${doc.category}) — SHA-256 ${doc.sha256.slice(0, 16)}… verified locally.${
+          isRegistryUpload ? ' Submitted to the registry verification queue for re-verification.' : ''
+        }`,
         token: doc.sha256,
       });
-      toast('Document uploaded and SHA-256 verified.', 'success');
+      toast(
+        isRegistryUpload
+          ? 'Document uploaded and SHA-256 verified — sent to the Registry Verifier queue.'
+          : 'Document uploaded and SHA-256 verified.',
+        'success',
+      );
     },
     [state.activeProfileId, updateProfile, appendAudit, toast],
   );
@@ -658,6 +1095,319 @@ function LoadedAppProvider({ initial, children }: { initial: BootPayload; childr
     [state.activeProfileId, updateProfile, appendAudit, toast],
   );
 
+  const updateInsuranceRequirement = useCallback(
+    async (
+      patch: Partial<Pick<InsuranceRequirement, 'coverType' | 'hypothecationBankName' | 'addons' | 'loanFacility'>>,
+    ) => {
+      const profileId = state.activeProfileId;
+      const current = state.profiles[profileId];
+      const nowDate = new Date();
+      const lender = getLender(state.activeLenderId);
+      const officer = BRE_OFFICER_CREDENTIALS[lender.id] ?? BRE_OFFICER_CREDENTIALS.hdfc;
+      const next: InsuranceRequirement = {
+        ...current.insurance.requirement,
+        ...patch,
+        updatedAt: nowDate.toISOString(),
+        updatedBy:
+          role === 'lender'
+            ? `${lender.name} · ${officer.officer} (${officer.empId})`
+            : 'SME Owner',
+      };
+      updateProfile(profileId, (profileCurrent) => ({
+        ...profileCurrent,
+        insurance: { ...profileCurrent.insurance, requirement: next },
+      }));
+      await appendAudit(profileId, {
+        actor: role === 'lender' ? 'Lender' : 'SME Owner',
+        action: 'insurance_requirement_updated',
+        detail: `Bank-insisted insurance requirement updated — ${COVER_TYPE_SHORT[next.coverType]} · hypothecation / Loss Payee in favour of ${next.hypothecationBankName} · add-ons: ${next.addons.join(', ') || 'None'}.`,
+        lenderId: role === 'lender' ? lender.id : undefined,
+      });
+      toast(
+        role === 'lender'
+          ? 'Insurance requirement synced to the SME Owner Insurance tab.'
+          : 'Insurance requirement updated.',
+        'success',
+      );
+    },
+    [state.activeProfileId, state.profiles, state.activeLenderId, role, updateProfile, appendAudit, toast],
+  );
+
+  const activateInsurancePlan = useCallback(
+    async (plan: InsurancePlan, sumInsuredLakhs: number): Promise<InsurancePolicy> => {
+      const profileId = state.activeProfileId;
+      const current = state.profiles[profileId];
+      const nowDate = new Date();
+      const requirement = current.insurance.requirement;
+      const policyNumber = `${plan.insurerShort}/${plan.coverType}/${nowDate.getFullYear()}/${Math.floor(100000 + Math.random() * 900000)}`;
+      const docId = makeId('doc');
+      const built = buildPolicyFromPlan({
+        plan,
+        sumInsuredLakhs,
+        requirement,
+        borrowerName: current.legalName,
+        now: nowDate,
+        policyNumber,
+      });
+      const policyWithId: InsurancePolicy = { ...built, docId };
+      const verificationHash = await sha256Hex(
+        stableStringify({ ...policyWithId, verificationHash: '' }),
+      );
+      const policy: InsurancePolicy = { ...policyWithId, verificationHash };
+      const preview = JSON.stringify(
+        {
+          sandbox: true,
+          recordType: 'insurance_policy_schedule',
+          marketplace: 'sme.bom.ae (sandbox)',
+          borrower: { id: current.id, name: current.legalName, gstin: current.gstin, pan: current.pan },
+          policy,
+        },
+        null,
+        2,
+      );
+      const docSha = await sha256Hex(preview);
+      const doc: VaultDocument = {
+        id: docId,
+        name: `${plan.insurerShort}_${plan.coverType}_Policy_${policyNumber.replace(/[^A-Za-z0-9]+/g, '-')}.pdf`,
+        category: 'Insurance Policy',
+        period: `${policy.coverType} · ${policy.policyNumber}`,
+        issuer: policy.insurerName,
+        mimeType: 'application/pdf',
+        size: 196_608,
+        sha256: docSha,
+        uploadedAt: nowDate.toISOString(),
+        source: 'demo',
+        health: 'healthy',
+        verified: true,
+        preview,
+        note: 'Policy schedule generated via the sme.bom.ae insurer marketplace (sandbox). Policy SHA-256 covers the schedule with verificationHash set to empty.',
+      };
+      updateProfile(profileId, (profileCurrent) => ({
+        ...profileCurrent,
+        insurance: { ...profileCurrent.insurance, policy },
+        docs: [doc, ...profileCurrent.docs.filter((item) => item.category !== 'Insurance Policy')],
+      }));
+      await appendAudit(profileId, {
+        actor: 'SME Owner',
+        action: 'insurance_policy_activated',
+        detail: `Activated ${plan.insurerName} plan "${plan.planName}" (${plan.coverType}) — sum insured ${formatLakhs(sumInsuredLakhs)}; Bank Hypothecation clause added in favour of ${requirement.hypothecationBankName}.`,
+        token: verificationHash,
+      });
+      toast(
+        `Policy activated — ${plan.insurerName} ${plan.coverType} with Bank Hypothecation clause in favour of ${requirement.hypothecationBankName}.`,
+        'success',
+      );
+      return policy;
+    },
+    [state.activeProfileId, state.profiles, updateProfile, appendAudit, toast],
+  );
+
+  const saveUploadedInsurancePolicy = useCallback(
+    async (policy: InsurancePolicy, doc: VaultDocument) => {
+      const profileId = state.activeProfileId;
+      updateProfile(profileId, (current) => ({
+        ...current,
+        insurance: { ...current.insurance, policy },
+        docs: [doc, ...current.docs.filter((item) => item.category !== 'Insurance Policy')],
+      }));
+      await appendAudit(profileId, {
+        actor: 'SME Owner',
+        action: 'insurance_policy_uploaded',
+        detail: `Uploaded existing ${policy.insurerName} ${policy.coverType} policy ${policy.policyNumber} — sum insured ${formatLakhs(policy.sumInsuredLakhs)}; Bank Hypothecation clause ${policy.hypothecation.included ? `in favour of ${policy.hypothecation.bankName}` : 'not attached'}.`,
+        token: policy.verificationHash,
+      });
+      toast(`Policy uploaded and SHA-256 verified — ${policy.policyNumber} added to Active Policy Vault.`, 'success');
+    },
+    [state.activeProfileId, updateProfile, appendAudit, toast],
+  );
+
+  const toggleInsurancePlanPublished = useCallback(
+    (planId: string, published: boolean) => {
+      setState((prev) => ({
+        ...prev,
+        publishedInsurancePlans: { ...prev.publishedInsurancePlans, [planId]: published },
+      }));
+      const plan = getInsurancePlan(planId);
+      toast(
+        `${plan?.planName ?? 'Plan'} ${published ? 'published on' : 'unpublished from'} sme.bom.ae (sandbox).`,
+        published ? 'success' : 'info',
+      );
+    },
+    [toast],
+  );
+
+  const sendContactMessage = useCallback(
+    async (input: ContactMessageInput): Promise<ContactActivity> => {
+      const profileId = state.activeProfileId;
+      const timestamp = new Date().toISOString();
+      const token = await sha256Hex(
+        stableStringify({
+          channel: input.channel,
+          recipientEmail: input.recipientEmail,
+          subject: input.subject,
+          timestamp,
+          nonce: randomHex(8),
+        }),
+      );
+      const entry: ContactActivity = {
+        id: makeId('msg'),
+        timestamp,
+        channel: input.channel,
+        recipientName: input.recipientName,
+        recipientEmail: input.recipientEmail,
+        organization: input.organization,
+        subject: input.subject,
+        body: input.body,
+        status: 'sent_sandbox',
+        token,
+      };
+      updateProfile(profileId, (current) => ({
+        ...current,
+        contactActivity: [entry, ...current.contactActivity],
+      }));
+      await appendAudit(profileId, {
+        actor: 'SME Owner',
+        action: 'contact_message_sent',
+        detail: `Message sent to ${input.recipientName} (${input.organization}) via Contact Desk — "${input.subject}".`,
+        token,
+      });
+      toast(`Message sent to ${input.recipientName} (sandbox) and saved to activity log.`, 'success');
+      return entry;
+    },
+    [state.activeProfileId, updateProfile, appendAudit, toast],
+  );
+
+  const raiseClarification = useCallback(
+    async (profileId: ProfileId, input: RaiseClarificationInput): Promise<ClarificationRequest> => {
+      const target = state.profiles[profileId];
+      if (!target) throw new Error('Business profile not found.');
+      const timestamp = new Date().toISOString();
+      const subject = input.subject.trim();
+      const detail = input.detail.trim();
+      if (!subject || !detail) throw new Error('Enter both a subject and the clarification detail.');
+      const token = await sha256Hex(
+        stableStringify({
+          profileId,
+          source: input.source,
+          category: input.category,
+          subject,
+          detail,
+          timestamp,
+          nonce: randomHex(8),
+        }),
+      );
+      const contactActivityId = makeId('msg');
+      let activity: ContactActivity;
+      let requestedBy: string;
+      let organization: string;
+      if (input.source === 'ca') {
+        requestedBy = target.ca.name;
+        organization = target.ca.firm;
+        activity = {
+          id: contactActivityId,
+          timestamp,
+          channel: 'ca',
+          recipientName: target.ca.name,
+          recipientEmail: target.ca.email,
+          organization: target.ca.firm,
+          subject: `Clarification request: ${subject}`,
+          body: detail,
+          status: 'received_sandbox',
+          direction: 'incoming',
+          token,
+        };
+      } else {
+        const lender = getLender(state.activeLenderId);
+        const contact = BANK_RM_CONTACTS[lender.id] ?? BANK_RM_CONTACTS.hdfc;
+        const officer = BRE_OFFICER_CREDENTIALS[lender.id] ?? BRE_OFFICER_CREDENTIALS.hdfc;
+        requestedBy = `${lender.name} · ${contact.name}`;
+        organization = lender.name;
+        activity = {
+          id: contactActivityId,
+          timestamp,
+          channel: 'bank',
+          recipientName: contact.name,
+          recipientEmail: contact.email,
+          organization: `${lender.name} · ${officer.empId}`,
+          subject: `Bank query: ${subject}`,
+          body: detail,
+          status: 'received_sandbox',
+          direction: 'incoming',
+          token,
+        };
+      }
+      const request: ClarificationRequest = {
+        id: makeId('clr'),
+        source: input.source,
+        category: input.category,
+        subject,
+        detail,
+        requestedBy,
+        organization,
+        requestedAt: timestamp,
+        status: 'open',
+        token,
+        contactActivityId,
+      };
+      updateProfile(profileId, (current) => ({
+        ...current,
+        clarifications: [request, ...current.clarifications],
+        contactActivity: [
+          { ...activity, relatedClarificationId: request.id },
+          ...current.contactActivity,
+        ],
+      }));
+      await appendAudit(profileId, {
+        actor: input.source === 'ca' ? 'CA' : 'Lender',
+        action: input.source === 'ca' ? 'ca_query_raised' : 'bank_query_raised',
+        detail:
+          input.source === 'ca'
+            ? `${requestedBy} raised a clarification request and put ${target.legalName} on file hold — "${subject}". Pushed to the SME dashboard and Contact Desk.`
+            : `${requestedBy} raised a bank query on ${target.legalName} — "${subject}". Sent to the SME Contact Desk.`,
+        token,
+        lenderId: input.source === 'bank' ? state.activeLenderId : undefined,
+      });
+      toast(
+        input.source === 'ca'
+          ? `Clarification sent to ${target.shortName} — file is on hold until resolved.`
+          : `Bank query sent to ${target.shortName}'s Contact Desk.`,
+        'success',
+      );
+      return request;
+    },
+    [state.activeProfileId, state.profiles, updateProfile, appendAudit, toast],
+  );
+
+  const resolveClarification = useCallback(
+    async (profileId: ProfileId, clarificationId: string) => {
+      const target = state.profiles[profileId];
+      const query = target?.clarifications.find((item) => item.id === clarificationId);
+      if (!target || !query || query.status === 'resolved') return;
+      const resolvedAt = new Date().toISOString();
+      updateProfile(profileId, (current) => ({
+        ...current,
+        clarifications: current.clarifications.map((item) =>
+          item.id === clarificationId
+            ? { ...item, status: 'resolved', resolvedAt, resolvedBy: 'SME Owner' }
+            : item,
+        ),
+      }));
+      await appendAudit(profileId, {
+        actor: 'SME Owner',
+        action: 'clarification_resolved',
+        detail: `Resolved clarification request from ${query.requestedBy} (${query.organization}) — "${query.subject}".`,
+        token: query.token,
+      });
+      toast(
+        query.source === 'ca'
+          ? 'Clarification marked resolved — the CA file hold is lifted.'
+          : 'Bank query marked resolved.',
+        'success',
+      );
+    },
+    [state.profiles, updateProfile, appendAudit, toast],
+  );
+
   const updateBusinessProfile = useCallback(
     (patch: Partial<Pick<Profile, 'gstin' | 'pan' | 'addressLine' | 'city' | 'state' | 'pincode'>>) => {
       const profileId = state.activeProfileId;
@@ -695,7 +1445,7 @@ function LoadedAppProvider({ initial, children }: { initial: BootPayload; childr
           financialYear,
         }),
       );
-      const udin = `${1 + Math.floor(Math.random() * 9)}${Array.from({ length: 17 }, () => Math.floor(Math.random() * 10)).join('')}`;
+      const udin = generateSimulatedUdin(CA_MEMBERSHIP_NO, certifiedAt);
       const stampHash = await sha256Hex(
         stableStringify({
           udin,
@@ -732,6 +1482,195 @@ function LoadedAppProvider({ initial, children }: { initial: BootPayload; childr
     [state.profiles, updateProfile, appendAudit, toast],
   );
 
+  const certifyBankCertificate = useCallback(
+    async (profileId: ProfileId, type: CaBankCertificateType): Promise<CaBankCertificate> => {
+      const target = state.profiles[profileId];
+      if (!target) throw new Error('Business profile not found.');
+      const certifiedAt = new Date();
+      const certificate = await buildBankCertificate({ profile: target, type, certifiedAt });
+      updateProfile(profileId, (current) => ({
+        ...current,
+        caBankCertificates: [
+          certificate,
+          ...current.caBankCertificates.filter((item) => item.type !== type),
+        ],
+      }));
+      await appendAudit(profileId, {
+        actor: 'CA',
+        action: 'ca_bank_certificate_certified',
+        detail: `${target.ca.name} certified ${certificate.label} for ${target.legalName} (${certificate.financialYear}) — simulated UDIN ${certificate.udin} attached; synced live to the Bank BRE Pack.`,
+        token: certificate.stampHash,
+      });
+      toast(
+        `${getBankCertificateDefinition(type).shortLabel} certified — UDIN ${certificate.udin} synced to the BRE Pack.`,
+        'success',
+      );
+      return certificate;
+    },
+    [state.profiles, updateProfile, appendAudit, toast],
+  );
+
+  const toggleStatutoryChecklist = useCallback(
+    async (profileId: ProfileId, itemId: StatutoryChecklistId, done: boolean) => {
+      const target = state.profiles[profileId];
+      const item = target?.statutoryChecklist.find((entry) => entry.id === itemId);
+      if (!target || !item || !item.applicable) return;
+      const updatedAt = new Date().toISOString();
+      updateProfile(profileId, (current) => ({
+        ...current,
+        statutoryChecklist: current.statutoryChecklist.map((entry) =>
+          entry.id === itemId
+            ? {
+                ...entry,
+                done,
+                completedAt: done ? updatedAt : undefined,
+                updatedBy: done ? target.ca.name : undefined,
+              }
+            : entry,
+        ),
+      }));
+      await appendAudit(profileId, {
+        actor: 'CA',
+        action: 'ca_checklist_updated',
+        detail: `Statutory audit & filing checklist updated for ${target.legalName} — ${item.label}: ${done ? 'marked complete' : 'reopened'}.`,
+      });
+      toast(`${item.label} ${done ? 'marked complete' : 'reopened'}.`, 'success');
+    },
+    [state.profiles, updateProfile, appendAudit, toast],
+  );
+
+  const recordBreDecision = useCallback(
+    async (profileId: ProfileId, input: RecordBreDecisionInput): Promise<BreSanctionDecision> => {
+      const target = state.profiles[profileId];
+      if (!target) throw new Error('Business profile not found.');
+      const lender = getLender(state.activeLenderId);
+      const officer = BRE_OFFICER_CREDENTIALS[lender.id] ?? BRE_OFFICER_CREDENTIALS.hdfc;
+      const decidedAt = new Date().toISOString();
+      let clarification: ClarificationRequest | undefined;
+      if (input.decision === 'query_raised') {
+        const subject = input.querySubject?.trim() || `Bank query on ${target.legalName} credit proposal`;
+        const detail =
+          input.queryDetail?.trim() ||
+          input.notes.trim() ||
+          'Please review the query and respond through Contact Desk.';
+        clarification = await raiseClarification(profileId, {
+          source: 'bank',
+          category: 'document',
+          subject,
+          detail,
+        });
+      }
+      const label =
+        input.decision === 'in_principle_sanction'
+          ? 'In-Principle Sanction'
+          : input.decision === 'hold'
+            ? 'Hold'
+            : 'Bank Query';
+      const prefix =
+        input.decision === 'in_principle_sanction'
+          ? 'IPS'
+          : input.decision === 'hold'
+            ? 'HOLD'
+            : 'QRY';
+      const reference = `${prefix}-${lender.id.toUpperCase()}-${new Date().getFullYear()}-${Math.floor(100000 + Math.random() * 900000)}`;
+      const amountLakhs =
+        input.decision === 'in_principle_sanction' &&
+        typeof input.amountLakhs === 'number' &&
+        Number.isFinite(input.amountLakhs) &&
+        input.amountLakhs > 0
+          ? round2(input.amountLakhs)
+          : undefined;
+      const notes =
+        input.notes.trim() ||
+        (input.decision === 'in_principle_sanction'
+          ? 'In-principle sanction subject to satisfactory insurance, CERSAI charge creation and pre-disbursement conditions.'
+          : input.decision === 'hold'
+            ? 'Proposal put on hold pending clarification / credit committee review.'
+            : 'Bank query raised — awaiting SME response through Contact Desk.');
+      const token = await sha256Hex(
+        stableStringify({
+          profileId,
+          lenderId: lender.id,
+          decision: input.decision,
+          amountLakhs: amountLakhs ?? null,
+          notes,
+          reference,
+          decidedAt,
+          nonce: randomHex(8),
+        }),
+      );
+      const decision: BreSanctionDecision = {
+        id: makeId('dec'),
+        decision: input.decision,
+        lenderId: lender.id,
+        lenderName: lender.name,
+        officer: `${officer.officer} (${officer.empId})`,
+        decidedAt,
+        amountLakhs,
+        notes,
+        reference,
+        token,
+        clarificationId: clarification?.id,
+      };
+      updateProfile(profileId, (current) => ({
+        ...current,
+        breDecisions: [decision, ...current.breDecisions],
+      }));
+      await appendAudit(profileId, {
+        actor: 'Lender',
+        action: 'sanction_decision_recorded',
+        detail: `${lender.name} recorded ${label} for ${target.legalName}${amountLakhs ? ` — ${formatLakhs(amountLakhs)}` : ''}. Ref ${reference}. ${notes}`,
+        token,
+        lenderId: lender.id,
+      });
+      toast(
+        input.decision === 'in_principle_sanction'
+          ? `In-Principle Sanction recorded${amountLakhs ? ` — ${formatLakhs(amountLakhs)}` : ''}. Ref ${reference}.`
+          : input.decision === 'hold'
+            ? `Proposal put on Hold. Ref ${reference}.`
+            : `Bank query sent to ${target.shortName}'s Contact Desk. Ref ${reference}.`,
+        'success',
+      );
+      return decision;
+    },
+    [state.activeLenderId, state.profiles, raiseClarification, updateProfile, appendAudit, toast],
+  );
+
+  const updateCersaiReadiness = useCallback(
+    async (profileId: ProfileId, step: CersaiStepId, value: boolean) => {
+      const target = state.profiles[profileId];
+      if (!target) return;
+      const lender = getLender(state.activeLenderId);
+      const officer = BRE_OFFICER_CREDENTIALS[lender.id] ?? BRE_OFFICER_CREDENTIALS.hdfc;
+      const updatedAt = new Date().toISOString();
+      const stepLabel =
+        step === 'collateral_documents_collected'
+          ? 'Collateral documents collected'
+          : step === 'registry_verification_complete'
+            ? 'Registry verification complete'
+            : step === 'charge_holder_consent'
+              ? 'Charge-holder & borrower consent'
+              : 'CERSAI filing acknowledged';
+      updateProfile(profileId, (current) => ({
+        ...current,
+        cersai: {
+          ...current.cersai,
+          steps: { ...current.cersai.steps, [step]: value },
+          updatedAt,
+          updatedBy: `${lender.name} · ${officer.officer} (${officer.empId})`,
+        },
+      }));
+      await appendAudit(profileId, {
+        actor: 'Lender',
+        action: 'cersai_readiness_updated',
+        detail: `CERSAI security-interest readiness updated for ${target.legalName} — ${stepLabel}: ${value ? 'complete' : 'pending'}.`,
+        lenderId: lender.id,
+      });
+      toast(`CERSAI readiness updated — ${stepLabel} ${value ? 'marked complete' : 'set pending'}.`, 'success');
+    },
+    [state.activeLenderId, state.profiles, updateProfile, appendAudit, toast],
+  );
+
   const stampRegistryVerification = useCallback(
     async (profileId: ProfileId, docId: string): Promise<{ registryRef: string; stampHash: string } | null> => {
       const target = state.profiles[profileId];
@@ -766,6 +1705,13 @@ function LoadedAppProvider({ initial, children }: { initial: BootPayload; childr
                 govVerifiedBy: verifiedBy,
                 govRegistryRef: registryRef,
                 govStampHash: stampHash,
+                govRejected: false,
+                govRejectedAt: undefined,
+                govRejectedBy: undefined,
+                govRejectionCode: undefined,
+                govRejectionReason: undefined,
+                govRejectionNote: undefined,
+                govRejectionResolvedByDocId: undefined,
               }
             : item,
         ),
@@ -778,6 +1724,71 @@ function LoadedAppProvider({ initial, children }: { initial: BootPayload; childr
       });
       toast(`Registry verification stamped — ${doc.category} is now Gov-Verified.`, 'success');
       return { registryRef, stampHash };
+    },
+    [state.profiles, updateProfile, appendAudit, toast],
+  );
+
+  const rejectRegistryVerification = useCallback(
+    async (profileId: ProfileId, docId: string, code: RegistryRejectionCode, note?: string) => {
+      const target = state.profiles[profileId];
+      const doc = target?.docs.find((item) => item.id === docId);
+      if (!target || !doc) return;
+      if (!REGISTRY_DOC_CATEGORIES.includes(doc.category)) {
+        throw new Error('Only Land Patta / Title Deed, Lease Agreement and Trade License records can be flagged or rejected.');
+      }
+      const option = getRejectionOption(code);
+      const rejectedAt = new Date().toISOString();
+      const verifier = VERIFIER_CREDENTIALS[target.state] ?? {
+        node: `${target.state} e-Registry Node`,
+        officer: 'Registry Verifier',
+        id: 'GOV-IN-0412',
+      };
+      const rejectedBy = `Government / Registry Verifier · ${verifier.node} (${verifier.id})`;
+      const cleanNote = note?.trim() || undefined;
+      const token = await sha256Hex(
+        stableStringify({
+          documentSha256: doc.sha256,
+          code,
+          note: cleanNote ?? '',
+          rejectedAt,
+          rejectedBy,
+          profileId,
+          documentId: doc.id,
+          nonce: randomHex(6),
+        }),
+      );
+      updateProfile(profileId, (current) => ({
+        ...current,
+        docs: current.docs.map((item) =>
+          item.id === docId
+            ? {
+                ...item,
+                govVerified: false,
+                govVerifiedAt: undefined,
+                govVerifiedBy: undefined,
+                govRegistryRef: undefined,
+                govStampHash: undefined,
+                govRejected: true,
+                govRejectedAt: rejectedAt,
+                govRejectedBy: rejectedBy,
+                govRejectionCode: code,
+                govRejectionReason: option.label,
+                govRejectionNote: cleanNote,
+                govRejectionResolvedByDocId: undefined,
+              }
+            : item,
+        ),
+      }));
+      await appendAudit(profileId, {
+        actor: 'Government Verifier',
+        action: 'registry_rejected',
+        detail: `Registry verification flagged / rejected for ${doc.category} (${doc.name}) — ${option.label}${cleanNote ? `: ${cleanNote}` : ''}. Fix instruction sent to the SME Offline Collateral tab.`,
+        token,
+      });
+      toast(
+        `${doc.category} flagged — rejection reason and fix instruction sent to ${target.shortName}'s Offline Collateral tab.`,
+        'warning',
+      );
     },
     [state.profiles, updateProfile, appendAudit, toast],
   );
@@ -953,10 +1964,7 @@ function LoadedAppProvider({ initial, children }: { initial: BootPayload; childr
 
   /* ---------------------------- reset ------------------------------ */
   const resetDemoData = useCallback(async () => {
-    const oldDocs = [
-      ...state.profiles.apex.docs,
-      ...state.profiles.metro.docs,
-    ].filter((doc) => doc.hasBlob);
+    const oldDocs = Object.values(state.profiles).flatMap((item) => item.docs).filter((doc) => doc.hasBlob);
     oldDocs.forEach((doc) => {
       void deleteFileBlob(doc.id);
     });
@@ -964,13 +1972,15 @@ function LoadedAppProvider({ initial, children }: { initial: BootPayload; childr
     setState(fresh);
     setRoleState('sme');
     setPage('overview');
+    setRoleLoginSession(null);
+    setSmeOtpChallenge(null);
     setSidebarOpen(false);
     setSettingsOpen(false);
     setExportOpen(false);
     setConsentComposerOpen(false);
     setConsentPrefillLender(null);
     setNow(new Date());
-    toast('Demo data reset to the two seeded SME profiles.', 'success');
+    toast('Demo data reset to the two seeded SME profiles — custom businesses were removed.', 'success');
   }, [state.profiles, toast]);
 
   const value: AppContextValue = {
@@ -988,8 +1998,16 @@ function LoadedAppProvider({ initial, children }: { initial: BootPayload; childr
     consentPrefillLender,
     proxyAvailable,
     toasts,
+    roleLoginSession,
     navigate,
     setRole,
+    setRoleLoginLocked,
+    requestSmeLoginOtp,
+    loginWithRole,
+    logoutRole,
+    createBusiness,
+    downloadVaultBackup,
+    restoreVaultBackup,
     switchProfile,
     switchLender,
     previewAsLender,
@@ -1008,8 +2026,20 @@ function LoadedAppProvider({ initial, children }: { initial: BootPayload; childr
     applyItrJson,
     updateAssetLiability,
     updateStockStatement,
+    updateInsuranceRequirement,
+    activateInsurancePlan,
+    saveUploadedInsurancePolicy,
+    toggleInsurancePlanPublished,
+    sendContactMessage,
+    raiseClarification,
+    resolveClarification,
     certifyFinancials,
+    certifyBankCertificate,
+    toggleStatutoryChecklist,
+    recordBreDecision,
+    updateCersaiReadiness,
     stampRegistryVerification,
+    rejectRegistryVerification,
     updateBusinessProfile,
     linkBankAccounts,
     syncAA,

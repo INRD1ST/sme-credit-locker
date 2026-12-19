@@ -1,5 +1,6 @@
 import { OFFLINE_COLLATERAL_CATEGORIES } from '../data/catalog';
 import type { LenderOffer, Profile, ProfileAnalytics, RedFlag, ScoreComponent } from '../types';
+import { evaluateInsurance, getInsuranceSummary } from './insurance';
 import { computeStockDP } from './stock';
 import {
   formatCountdown,
@@ -182,8 +183,13 @@ function summaryAnswer(ctx: AnalystContext): string {
   lines.push(
     `**Best available match:** ${offerLine(offers[0])}.`,
   );
+  const insurance = evaluateInsurance(profile, now);
+  const insuranceSummary = getInsuranceSummary(insurance);
+  const insuranceLine = insurance.policy
+    ? `${insuranceSummary.label} — ${insurance.policy.insurerName} ${insurance.policy.coverType} policy ${insurance.policy.policyNumber}, sum insured ${formatLakhs(insurance.policy.sumInsuredLakhs)} vs live stock ${formatLakhs(insurance.stockValueLakhs)}, Loss Payee in favour of ${insurance.requirement.hypothecationBankName} (clause ${insurance.clauseStatus.replace('_', ' ')}).`
+    : `${insuranceSummary.label} — bank requires ${insurance.requirement.coverType} with Loss Payee clause in favour of ${insurance.requirement.hypothecationBankName}.`;
   lines.push(
-    `**Next compliance deadline:** ${nextLine}. Net GST payable for ${taxSummary.periodLabel} is ${formatLakhs(taxSummary.netPayable)}.\n\n**Consent status:** ${activeConsents} active consent grant${activeConsents === 1 ? '' : 's'} currently allow lender access.`,
+    `**Next compliance deadline:** ${nextLine}. Net GST payable for ${taxSummary.periodLabel} is ${formatLakhs(taxSummary.netPayable)}.\n\n**Insurance & Bank Clause:** ${insuranceLine}\n\n**Consent status:** ${activeConsents} active consent grant${activeConsents === 1 ? '' : 's'} currently allow lender access.`,
   );
   lines.push(
     `**Recommended next move:** ${
@@ -496,6 +502,8 @@ export function buildAnalystSnapshot(ctx: AnalystContext): Record<string, unknow
   const { profile, analytics, now } = ctx;
   const { metrics, score, exposure, offers, redFlags, taxSummary } = analytics;
   const stockDP = computeStockDP(profile.stockStatement, now);
+  const insurance = evaluateInsurance(profile, now);
+  const insuranceSummary = getInsuranceSummary(insurance);
   const assetLiabilityTotals = {
     totalAssetsLakhs: Math.round(profile.assetLiability.filter((item) => item.type === 'asset').reduce((total, item) => total + item.value, 0) * 100) / 100,
     totalLiabilitiesLakhs: Math.round(profile.assetLiability.filter((item) => item.type === 'liability').reduce((total, item) => total + item.value, 0) * 100) / 100,
@@ -640,6 +648,48 @@ export function buildAnalystSnapshot(ctx: AnalystContext): Record<string, unknow
       eligibleReceivablesAfterMarginLakhs: stockDP.eligibleReceivablesAfterMargin,
       finalDrawingPowerLakhs: stockDP.finalDrawingPower,
       items: profile.stockStatement.items,
+    },
+    insuranceAndBankClause: {
+      statusLabel: insuranceSummary.label,
+      statusTone: insuranceSummary.tone,
+      requirement: {
+        coverType: insurance.requirement.coverType,
+        hypothecationBankName: insurance.requirement.hypothecationBankName,
+        addons: insurance.requirement.addons,
+        loanFacility: insurance.requirement.loanFacility,
+      },
+      requiredClauseText: insurance.requiredClauseText,
+      policy: insurance.policy
+        ? {
+            source: insurance.policy.source,
+            planName: insurance.policy.planName,
+            insurerName: insurance.policy.insurerName,
+            coverType: insurance.policy.coverType,
+            policyNumber: insurance.policy.policyNumber,
+            sumInsuredLakhs: insurance.policy.sumInsuredLakhs,
+            annualPremiumRupees: insurance.policy.annualPremiumRupees,
+            addons: insurance.policy.addons,
+            startDate: insurance.policy.startDate,
+            renewalDate: insurance.policy.renewalDate,
+            hypothecation: insurance.policy.hypothecation,
+            verificationHash: insurance.policy.verificationHash,
+          }
+        : null,
+      policyStatus: insurance.policyStatus,
+      daysToRenewal: insurance.daysToRenewal,
+      clauseStatus: insurance.clauseStatus,
+      clauseMessage: insurance.clauseMessage,
+      coverageStatus: insurance.coverageStatus,
+      bsusWaiverApplied: insurance.bsusWaiverApplied,
+      shortfallPct: insurance.shortfallPct,
+      shortfallLakhs: insurance.shortfallLakhs,
+      underinsuranceMessage: insurance.underinsuranceMessage,
+      stockValueLakhs: insurance.stockValueLakhs,
+      fixedAssetsLakhs: insurance.fixedAssetsLakhs,
+      insurableAssetsLakhs: insurance.insurableAssetsLakhs,
+      recommendedCoverType: insurance.recommendedCoverType,
+      missingAddons: insurance.missingAddons,
+      requirementAligned: insurance.requirementAligned,
     },
   };
 }

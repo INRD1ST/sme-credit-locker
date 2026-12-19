@@ -9,12 +9,14 @@ import {
   Landmark,
   LayoutDashboard,
   Lock,
+  MessageSquare,
   Package,
   Receipt,
   RotateCcw,
   Settings,
   ShieldCheck,
   Sparkles,
+  Umbrella,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -28,6 +30,7 @@ import {
   getLender,
 } from '../data/catalog';
 import { getLenderAccess } from '../lib/access';
+import { evaluateInsurance, getInsuranceSummary } from '../lib/insurance';
 import { computeStockDP } from '../lib/stock';
 import {
   formatNumberIN,
@@ -93,6 +96,8 @@ export function Sidebar() {
   );
   const mainDocsCount = profile.docs.length - offlineDocs.length;
   const stockDP = computeStockDP(profile.stockStatement, now);
+  const insuranceEvaluation = evaluateInsurance(profile, now);
+  const insuranceSummary = getInsuranceSummary(insuranceEvaluation);
   const clients = Object.values(state.profiles);
   const certifiedClients = clients.filter((client) => Boolean(client.caCertification)).length;
 
@@ -139,6 +144,19 @@ export function Sidebar() {
           icon: Receipt,
           alert: analytics.compliance.overdueCount > 0,
           meta: analytics.compliance.overdueCount > 0 ? String(analytics.compliance.overdueCount) : undefined,
+        },
+        {
+          id: 'insurance',
+          label: 'Insurance',
+          icon: Umbrella,
+          alert: insuranceSummary.needsAction,
+          meta: insuranceEvaluation.policy ? (insuranceSummary.needsAction ? 'Action' : 'Active') : 'New',
+        },
+        {
+          id: 'contact-desk',
+          label: 'Contact Desk',
+          icon: MessageSquare,
+          meta: String(profile.contactActivity.length),
         },
       ],
     },

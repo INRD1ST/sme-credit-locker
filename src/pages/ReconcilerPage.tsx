@@ -57,7 +57,7 @@ export function ReconcilerPage() {
 
   const { metrics } = analytics;
   const fin = profile.financials;
-  const allAccounts = AVAILABLE_AA_ACCOUNTS[profile.id];
+  const allAccounts = AVAILABLE_AA_ACCOUNTS[profile.id] ?? [];
   const unlinkedCount = allAccounts.length - profile.bankAccounts.length;
   const monthLabels = getTrailingMonthLabels(now);
 

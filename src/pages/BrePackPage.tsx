@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -7,17 +7,35 @@ import {
   CheckCircle2,
   Clock,
   FileJson,
+  FileSignature,
   FileText,
   Landmark,
+  Loader2,
   Lock,
   Package,
+  Scale,
   ShieldCheck,
   Sparkles,
+  Umbrella,
   Wallet,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { BRE_OFFICER_CREDENTIALS, getLender } from '../data/catalog';
+import { BRE_OFFICER_CREDENTIALS, LENDERS, getLender } from '../data/catalog';
+import {
+  COVER_TYPE_DESCRIPTION,
+  COVER_TYPE_SHORT,
+  INSURANCE_ADDONS,
+} from '../data/insurance';
 import { buildBrePack, isTenLakhPlusEligible } from '../lib/bre';
+import { BANK_CERTIFICATE_DEFINITIONS } from '../lib/ca';
+import { evaluateInsurance, getInsuranceSummary } from '../lib/insurance';
+import { CERSAI_STEPS, computeCersaiReadiness } from '../lib/registry';
+import type {
+  BreDecisionType,
+  CersaiStepId,
+  InsuranceAddon,
+  InsuranceCoverType,
+} from '../types';
 import {
   formatDate,
   formatDateTime,
@@ -30,7 +48,13 @@ import {
 } from '../lib/format';
 import { CashflowChart } from '../components/CashflowChart';
 import { LenderAccessDenied } from '../components/LenderAccessDenied';
-import { Badge, Button, CopyButton, cn } from '../components/ui';
+import { Badge, Button, CopyButton, cn, type BadgeTone } from '../components/ui';
+
+const BRE_DECISION_META: Record<BreDecisionType, { label: string; tone: BadgeTone }> = {
+  in_principle_sanction: { label: 'In-Principle Sanction', tone: 'emerald' },
+  hold: { label: 'Hold', tone: 'amber' },
+  query_raised: { label: 'Bank Query', tone: 'sky' },
+};
 
 function LockedCard({ title, message, className }: { title: string; message: string; className?: string }) {
   return (
@@ -82,10 +106,117 @@ function SmallStat({ label, value, hint }: { label: string; value: string; hint?
 }
 
 export function BrePackPage() {
-  const { state, profile, analytics, now, navigate } = useApp();
+  const {
+    state,
+    profile,
+    analytics,
+    now,
+    navigate,
+    updateInsuranceRequirement,
+    recordBreDecision,
+    updateCersaiReadiness,
+    toast,
+  } = useApp();
   const lender = getLender(state.activeLenderId);
   const pack = buildBrePack(profile, analytics, state.activeLenderId, now);
   const officer = BRE_OFFICER_CREDENTIALS[lender.id] ?? BRE_OFFICER_CREDENTIALS.hdfc;
+  const insuranceEvaluation = evaluateInsurance(profile, now);
+  const insuranceSummary = getInsuranceSummary(insuranceEvaluation);
+  const insuranceRequirement = insuranceEvaluation.requirement;
+  const insurancePolicy = insuranceEvaluation.policy;
+  const insuranceScope = pack.scopes.includes('insurance');
+  const bankOptions = Array.from(
+    new Set([...LENDERS.map((item) => item.name), insuranceRequirement.hypothecationBankName]),
+  );
+  const showRecommendation = pack.scopes.includes('stock') || pack.scopes.includes('collateral');
+  const cersaiReadiness = computeCersaiReadiness(profile.cersai);
+  const indicativeExposure = pack.memo.exposure?.total ?? 0;
+
+  const [decisionMode, setDecisionMode] = useState<BreDecisionType>('in_principle_sanction');
+  const [sanctionAmount, setSanctionAmount] = useState(() =>
+    indicativeExposure > 0 ? String(Math.round(indicativeExposure)) : '',
+  );
+  const [decisionNotes, setDecisionNotes] = useState('');
+  const [querySubject, setQuerySubject] = useState('');
+  const [queryDetail, setQueryDetail] = useState('');
+  const [decisionBusy, setDecisionBusy] = useState(false);
+  const [cersaiBusy, setCersaiBusy] = useState<CersaiStepId | null>(null);
+
+  useEffect(() => {
+    setDecisionMode('in_principle_sanction');
+    setSanctionAmount(indicativeExposure > 0 ? String(Math.round(indicativeExposure)) : '');
+    setDecisionNotes('');
+    setQuerySubject('');
+    setQueryDetail('');
+    setDecisionBusy(false);
+    setCersaiBusy(null);
+  }, [profile.id, state.activeLenderId, indicativeExposure]);
+
+  const selectDecisionMode = (mode: BreDecisionType) => {
+    setDecisionMode(mode);
+    if (mode === 'in_principle_sanction') {
+      if (!sanctionAmount && indicativeExposure > 0) setSanctionAmount(String(Math.round(indicativeExposure)));
+      setDecisionNotes(
+        'In-principle sanction subject to satisfactory insurance with Bank Hypothecation clause, CERSAI charge creation and pre-disbursement conditions.',
+      );
+    } else if (mode === 'hold') {
+      setDecisionNotes('Proposal put on hold pending clarification / credit committee review.');
+    } else {
+      setQuerySubject(`Bank query on ${profile.legalName} credit proposal`);
+      setQueryDetail(
+        'Please share the pending documents / clarification requested by the credit team and respond through Contact Desk.',
+      );
+    }
+  };
+
+  const handleRecordDecision = async () => {
+    if (decisionMode === 'query_raised' && (!querySubject.trim() || !queryDetail.trim())) {
+      toast('Enter both a query subject and detail before raising the bank query.', 'warning');
+      return;
+    }
+    if (decisionMode === 'hold' && !decisionNotes.trim()) {
+      toast('Add a short reason / note for putting the proposal on hold.', 'warning');
+      return;
+    }
+    setDecisionBusy(true);
+    try {
+      const parsedAmount = Number(sanctionAmount);
+      await recordBreDecision(profile.id, {
+        decision: decisionMode,
+        amountLakhs:
+          decisionMode === 'in_principle_sanction' && Number.isFinite(parsedAmount) && parsedAmount > 0
+            ? parsedAmount
+            : undefined,
+        notes: decisionMode === 'query_raised' ? queryDetail : decisionNotes,
+        querySubject: decisionMode === 'query_raised' ? querySubject : undefined,
+        queryDetail: decisionMode === 'query_raised' ? queryDetail : undefined,
+      });
+      if (decisionMode === 'query_raised') {
+        setQuerySubject('');
+        setQueryDetail('');
+      }
+    } catch (error) {
+      toast(error instanceof Error ? error.message : 'Could not record the BRE decision.', 'error');
+    } finally {
+      setDecisionBusy(false);
+    }
+  };
+
+  const handleCersaiToggle = async (stepId: CersaiStepId, value: boolean) => {
+    setCersaiBusy(stepId);
+    try {
+      await updateCersaiReadiness(profile.id, stepId, value);
+    } finally {
+      setCersaiBusy(null);
+    }
+  };
+
+  const handleInsuranceAddonToggle = (addon: InsuranceAddon) => {
+    const nextAddons = insuranceRequirement.addons.includes(addon)
+      ? insuranceRequirement.addons.filter((item) => item !== addon)
+      : [...insuranceRequirement.addons, addon];
+    void updateInsuranceRequirement({ addons: nextAddons });
+  };
 
   if (!pack.hasAccess) {
     return <LenderAccessDenied />;
@@ -149,6 +280,17 @@ export function BrePackPage() {
       received: Boolean(pack.stock),
       detail: pack.stock ? `DP ${formatLakhs(pack.stock.dp.finalDrawingPower)} · ${pack.stock.dp.staleness}` : 'Scope not consented',
       icon: <Package className="h-4 w-4" aria-hidden="true" />,
+    },
+    {
+      label: 'Insurance & Clause',
+      ok: scopeSet.has('insurance'),
+      received: Boolean(insurancePolicy),
+      detail: scopeSet.has('insurance')
+        ? insurancePolicy
+          ? `${insurancePolicy.coverType} · clause ${insuranceEvaluation.clauseStatus.replace('_', ' ')}`
+          : 'No active policy'
+        : 'Scope not consented',
+      icon: <Umbrella className="h-4 w-4" aria-hidden="true" />,
     },
   ];
 
@@ -223,7 +365,7 @@ export function BrePackPage() {
             Consent-scoped only
           </Badge>
         </div>
-        <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4 xl:grid-cols-7">
+        <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4 2xl:grid-cols-8">
           {checklist.map((item) => (
             <div
               key={item.label}
@@ -446,6 +588,74 @@ export function BrePackPage() {
             )}
           </div>
 
+          {/* CA Bank Certificates & CMA Desk — synced live from CA Workbench */}
+          {pack.financials ? (
+            <section className="card p-5">
+              <CardHeader
+                icon={<FileSignature className="h-[18px] w-[18px]" aria-hidden="true" />}
+                title="CA Bank Certificates & CMA"
+                subtitle="Audited BS & P&L, Net Worth, Turnover and CMA / End-Use certificates — each with its own simulated UDIN, synced live from the CA Workbench"
+                badge={
+                  <Badge tone={profile.caBankCertificates.length === BANK_CERTIFICATE_DEFINITIONS.length ? 'emerald' : 'amber'}>
+                    {profile.caBankCertificates.length} of {BANK_CERTIFICATE_DEFINITIONS.length} certified
+                  </Badge>
+                }
+              />
+              <div className="mt-4 grid gap-3 md:grid-cols-2">
+                {BANK_CERTIFICATE_DEFINITIONS.map((definition) => {
+                  const certificate = profile.caBankCertificates.find((item) => item.type === definition.type);
+                  return (
+                    <article
+                      key={definition.type}
+                      className={cn(
+                        'rounded-2xl border p-3.5',
+                        certificate ? 'border-emerald-200 bg-emerald-50/50' : 'border-slate-200 bg-slate-50/50',
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="text-[12px] font-extrabold leading-snug text-navy-950">{definition.label}</p>
+                        <Badge tone={certificate ? 'emerald' : 'amber'} className="shrink-0">
+                          {certificate ? 'Certified' : 'Pending'}
+                        </Badge>
+                      </div>
+                      {certificate ? (
+                        <>
+                          <p className="mt-2 break-all font-mono text-[11px] font-extrabold tracking-[0.03em] text-emerald-900">
+                            UDIN {certificate.udin}
+                          </p>
+                          <p className="mt-0.5 text-[10px] font-semibold text-slate-500">
+                            {certificate.caName} · {certificate.financialYear} · {formatDate(certificate.certifiedAt)}
+                          </p>
+                          <div className="mt-2.5 grid grid-cols-2 gap-2">
+                            {certificate.figures.map((figure) => (
+                              <div key={figure.label} className="rounded-lg bg-white px-2.5 py-2 ring-1 ring-slate-200/80">
+                                <p className="text-[8.5px] font-extrabold uppercase tracking-[0.08em] text-slate-400">{figure.label}</p>
+                                <p className="mt-0.5 text-[11px] font-extrabold text-navy-950">{figure.value}</p>
+                              </div>
+                            ))}
+                          </div>
+                          <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/80">
+                            <span className="truncate font-mono text-[9.5px] text-slate-500">Stamp {shortHash(certificate.stampHash, 18, 10)}</span>
+                            <CopyButton text={certificate.stampHash} compact />
+                          </div>
+                        </>
+                      ) : (
+                        <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
+                          Not yet certified. The CA can certify and attach a separate UDIN in the CA Workbench — it will appear here automatically.
+                        </p>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
+          ) : (
+            <LockedCard
+              title="CA Bank Certificates & CMA"
+              message="Financials scope not consented by the SME — certified Balance Sheet, Net Worth, Turnover and CMA certificates are hidden."
+            />
+          )}
+
           {/* AA cashflow */}
           {pack.aa && pack.memo.available && pack.memo.metrics ? (
             <section className="card min-w-0 p-5">
@@ -529,6 +739,10 @@ export function BrePackPage() {
                               <BadgeCheck className="h-3.5 w-3.5" aria-hidden="true" />
                               Gov-Verified
                             </Badge>
+                          ) : doc.govRejected && !doc.govRejectionResolvedByDocId ? (
+                            <Badge tone="red" dot className="shrink-0 self-start sm:self-auto">
+                              Registry rejected
+                            </Badge>
                           ) : (
                             <Badge tone="amber" dot className="shrink-0 self-start sm:self-auto">
                               Registry pending
@@ -569,6 +783,260 @@ export function BrePackPage() {
               message="Offline Collateral & A&L scope not consented by the SME — Land Patta, Lease, Trade License, registry status and A&L figures are hidden."
             />
           )}
+
+          {/* BRE sanction decision & CERSAI charge note */}
+          <section className="card overflow-hidden border-navy-200">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 px-5 py-4">
+              <div className="flex items-start gap-3">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-navy-50 text-navy-800">
+                  <Scale className="h-[18px] w-[18px]" aria-hidden="true" />
+                </span>
+                <div>
+                  <h3 className="text-[14.5px] font-extrabold tracking-tight text-navy-950">BRE Sanction Decision &amp; CERSAI Charge Note</h3>
+                  <p className="mt-0.5 text-[11.5px] font-medium leading-relaxed text-slate-500">
+                    Record the underwriting decision, raise a bank query to the SME Contact Desk, and track CERSAI security-interest registration readiness.
+                  </p>
+                </div>
+              </div>
+              {profile.breDecisions[0] ? (
+                <Badge tone={BRE_DECISION_META[profile.breDecisions[0].decision].tone} dot className="shrink-0">
+                  Latest: {BRE_DECISION_META[profile.breDecisions[0].decision].label}
+                </Badge>
+              ) : (
+                <Badge tone="slate" className="shrink-0">No decision recorded</Badge>
+              )}
+            </div>
+
+            <div className="grid gap-5 p-5 lg:grid-cols-12">
+              {/* Decision form */}
+              <div className="space-y-3 lg:col-span-7">
+                <div className="grid gap-2 sm:grid-cols-3">
+                  {(
+                    [
+                      { id: 'in_principle_sanction' as const, label: 'In-Principle Sanction', hint: 'Approve with conditions', activeClass: 'border-emerald-500 bg-emerald-50 text-emerald-900 ring-1 ring-emerald-300' },
+                      { id: 'query_raised' as const, label: 'Raise Bank Query', hint: 'Sent to SME Contact Desk', activeClass: 'border-sky-500 bg-sky-50 text-sky-900 ring-1 ring-sky-300' },
+                      { id: 'hold' as const, label: 'Hold', hint: 'Pause the proposal', activeClass: 'border-amber-500 bg-amber-50 text-amber-900 ring-1 ring-amber-300' },
+                    ]
+                  ).map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      onClick={() => selectDecisionMode(option.id)}
+                      aria-pressed={decisionMode === option.id}
+                      className={cn(
+                        'rounded-xl border px-3 py-2.5 text-left transition',
+                        decisionMode === option.id
+                          ? option.activeClass
+                          : 'border-slate-200 bg-white text-slate-600 hover:border-navy-300 hover:bg-slate-50',
+                      )}
+                    >
+                      <span className="block text-[11.5px] font-extrabold">{option.label}</span>
+                      <span className="mt-0.5 block text-[10px] font-medium opacity-75">{option.hint}</span>
+                    </button>
+                  ))}
+                </div>
+
+                {decisionMode === 'in_principle_sanction' && (
+                  <label className="block">
+                    <span className="mb-1 block text-[11px] font-bold text-slate-600">In-principle sanction amount (₹ Lakhs)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={sanctionAmount}
+                      onChange={(event) => setSanctionAmount(event.target.value)}
+                      placeholder={indicativeExposure > 0 ? String(Math.round(indicativeExposure)) : 'e.g. 150'}
+                      className="field h-10 py-2 text-right font-mono text-[12.5px] font-bold"
+                    />
+                    <span className="mt-1 block text-[10.5px] text-slate-500">
+                      Indicative eligible exposure: {indicativeExposure > 0 ? formatLakhs(indicativeExposure) : 'not available — AA scope may not be consented'}.
+                    </span>
+                  </label>
+                )}
+
+                {decisionMode === 'query_raised' && (
+                  <>
+                    <label className="block">
+                      <span className="mb-1 block text-[11px] font-bold text-slate-600">Bank query subject</span>
+                      <input
+                        type="text"
+                        value={querySubject}
+                        onChange={(event) => setQuerySubject(event.target.value)}
+                        placeholder="e.g. GST vs bank turnover gap — supporting bills required"
+                        className="field h-10 py-2 text-[12px] font-semibold"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="mb-1 block text-[11px] font-bold text-slate-600">Query detail sent to SME Contact Desk</span>
+                      <textarea
+                        value={queryDetail}
+                        onChange={(event) => setQueryDetail(event.target.value)}
+                        rows={4}
+                        placeholder="Explain what the credit team needs from the SME…"
+                        className="w-full resize-y rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 font-sans text-[11.5px] leading-relaxed text-slate-700 focus:border-navy-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-navy-500/15"
+                      />
+                    </label>
+                  </>
+                )}
+
+                {decisionMode !== 'query_raised' && (
+                  <label className="block">
+                    <span className="mb-1 block text-[11px] font-bold text-slate-600">
+                      {decisionMode === 'hold' ? 'Hold reason / internal note' : 'Sanction conditions / notes'}
+                    </span>
+                    <textarea
+                      value={decisionNotes}
+                      onChange={(event) => setDecisionNotes(event.target.value)}
+                      rows={4}
+                      placeholder={
+                        decisionMode === 'hold'
+                          ? 'e.g. Awaiting GST–bank reconciliation and revised stock statement'
+                          : 'e.g. Sanction subject to insurance Loss Payee clause, CERSAI filing and promoter guarantee'
+                      }
+                      className="w-full resize-y rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 font-sans text-[11.5px] leading-relaxed text-slate-700 focus:border-navy-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-navy-500/15"
+                    />
+                  </label>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant={decisionMode === 'in_principle_sanction' ? 'emerald' : decisionMode === 'hold' ? 'danger' : 'primary'}
+                    onClick={() => void handleRecordDecision()}
+                    disabled={decisionBusy}
+                  >
+                    {decisionBusy ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : decisionMode === 'in_principle_sanction' ? (
+                      <BadgeCheck className="h-4 w-4" aria-hidden="true" />
+                    ) : decisionMode === 'hold' ? (
+                      <Clock className="h-4 w-4" aria-hidden="true" />
+                    ) : (
+                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    {decisionBusy
+                      ? 'Recording…'
+                      : decisionMode === 'in_principle_sanction'
+                        ? 'Record In-Principle Sanction'
+                        : decisionMode === 'hold'
+                          ? 'Put Proposal on Hold'
+                          : 'Raise Bank Query & Send to Contact Desk'}
+                  </Button>
+                  <span className="text-[10px] font-medium text-slate-400">
+                    Recorded by {lender.name} · {officer.officer} ({officer.empId})
+                  </span>
+                </div>
+
+                {profile.breDecisions.length > 0 && (
+                  <div className="space-y-2 border-t border-slate-100 pt-3">
+                    <p className="text-[10px] font-extrabold uppercase tracking-[0.1em] text-slate-400">Decision history</p>
+                    {profile.breDecisions.slice(0, 4).map((decision) => {
+                      const meta = BRE_DECISION_META[decision.decision];
+                      return (
+                        <div key={decision.id} className="rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Badge tone={meta.tone} dot>{meta.label}</Badge>
+                              {decision.amountLakhs !== undefined && (
+                                <span className="font-mono text-[11.5px] font-extrabold text-navy-950">{formatLakhs(decision.amountLakhs)}</span>
+                              )}
+                              <span className="font-mono text-[10px] font-bold text-slate-500">{decision.reference}</span>
+                            </div>
+                            <span className="text-[10px] font-medium text-slate-400">{formatDateTime(decision.decidedAt)}</span>
+                          </div>
+                          <p className="mt-1.5 text-[11px] leading-relaxed text-slate-600">{decision.notes}</p>
+                          <p className="mt-1 text-[10px] font-medium text-slate-400">
+                            {decision.lenderName} · {decision.officer} · token {shortHash(decision.token, 10, 6)}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* CERSAI charge note & readiness */}
+              <div className="space-y-3 lg:col-span-5">
+                <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="text-[10px] font-extrabold uppercase tracking-[0.1em] text-slate-400">CERSAI security-interest readiness</p>
+                      <p className="mt-0.5 text-[13px] font-extrabold text-navy-950">{cersaiReadiness.label}</p>
+                    </div>
+                    <Badge tone={cersaiReadiness.tone} dot className="shrink-0">{cersaiReadiness.pct}%</Badge>
+                  </div>
+                  <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-white ring-1 ring-slate-200">
+                    <div
+                      className={cn(
+                        'h-full rounded-full transition-all duration-500',
+                        cersaiReadiness.tone === 'emerald'
+                          ? 'bg-emerald-500'
+                          : cersaiReadiness.tone === 'sky'
+                            ? 'bg-sky-500'
+                            : cersaiReadiness.tone === 'amber'
+                              ? 'bg-amber-500'
+                              : 'bg-slate-300',
+                      )}
+                      style={{ width: `${cersaiReadiness.pct}%` }}
+                    />
+                  </div>
+                  <p className="mt-1.5 text-[10.5px] font-semibold text-slate-500">
+                    {cersaiReadiness.completed} of {cersaiReadiness.total} steps complete
+                  </p>
+
+                  <div className="mt-3 space-y-2">
+                    {CERSAI_STEPS.map((step) => {
+                      const checked = Boolean(profile.cersai.steps[step.id]);
+                      const busy = cersaiBusy === step.id;
+                      return (
+                        <label
+                          key={step.id}
+                          className={cn(
+                            'flex cursor-pointer items-start gap-2.5 rounded-xl border px-3 py-2 transition',
+                            checked ? 'border-emerald-200 bg-emerald-50/70' : 'border-slate-200 bg-white hover:border-slate-300',
+                          )}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={busy}
+                            onChange={(event) => void handleCersaiToggle(step.id, event.target.checked)}
+                            className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-emerald-600 disabled:opacity-40"
+                          />
+                          <span className="min-w-0">
+                            <span className={cn('block text-[11.5px] font-extrabold', checked ? 'text-emerald-900' : 'text-navy-950')}>{step.label}</span>
+                            <span className="mt-0.5 block text-[10px] font-medium leading-snug text-slate-500">{step.description}</span>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  {profile.cersai.updatedBy && (
+                    <p className="mt-2.5 text-[10px] font-medium text-slate-400">
+                      Updated by {profile.cersai.updatedBy}
+                      {profile.cersai.updatedAt ? ` · ${formatDateTime(profile.cersai.updatedAt)}` : ''}
+                    </p>
+                  )}
+                </div>
+
+                <div className="rounded-2xl border border-navy-100 bg-navy-50/50 p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <p className="text-[10px] font-extrabold uppercase tracking-[0.1em] text-navy-700">CERSAI Charge Note</p>
+                    <CopyButton
+                      text={`CERSAI Charge Note — ${profile.legalName} (GSTIN ${profile.gstin})\nCharge holder: ${lender.name}\nSecurity interest: hypothecation of current assets (stock & book debts) and charge over eligible immovable collateral as per sanctioned terms.\nInsurance: ${insuranceRequirement.coverType} policy with Bank Hypothecation / Loss Payee clause in favour of ${insuranceRequirement.hypothecationBankName}.\nCERSAI readiness: ${cersaiReadiness.pct}% (${cersaiReadiness.label}).\nBorrower consent: as per sanction letter and charge creation documents.`}
+                      compact
+                    />
+                  </div>
+                  <p className="mt-2 text-[11px] leading-relaxed text-navy-950">
+                    Charge creation in favour of <strong className="font-extrabold">{lender.name}</strong> over the secured collateral of {profile.legalName} — hypothecation of current assets (stock &amp; book debts) and charge over eligible immovable property. CERSAI security-interest registration is to be filed within 30 days of creation of charge.
+                  </p>
+                  <p className="mt-2 border-t border-navy-100 pt-2 text-[10.5px] leading-relaxed text-slate-500">
+                    Insurance linkage: {insuranceRequirement.coverType} cover with Loss Payee in favour of {insuranceRequirement.hypothecationBankName}. {profile.cersai.note ? profile.cersai.note : 'Update the readiness checklist as charge creation progresses.'}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </section>
 
           {/* Red flags */}
           {memo.available ? (
@@ -659,6 +1127,23 @@ export function BrePackPage() {
                       : 'Pending — CA certification not yet attached. Treat financials as uncertified.'}
                   </div>
                 )}
+                {insuranceScope && (
+                  <div
+                    className={cn(
+                      'mt-2.5 rounded-xl border px-3.5 py-2.5 text-[11px] leading-relaxed',
+                      insuranceSummary.tone === 'emerald'
+                        ? 'border-emerald-200 bg-emerald-50/60 text-emerald-950'
+                        : insuranceSummary.tone === 'amber'
+                          ? 'border-amber-200 bg-amber-50/60 text-amber-950'
+                          : 'border-red-200 bg-red-50/60 text-red-950',
+                    )}
+                  >
+                    <strong className="font-extrabold">Insurance &amp; Bank Clause:</strong>{' '}
+                    {insurancePolicy
+                      ? `${insurancePolicy.coverType} · ${insurancePolicy.insurerName} · Policy ${insurancePolicy.policyNumber} · Sum insured ${formatLakhs(insurancePolicy.sumInsuredLakhs)} vs live stock ${formatLakhs(insuranceEvaluation.stockValueLakhs)} · ${insuranceSummary.label} · Loss Payee: ${insuranceRequirement.hypothecationBankName}.`
+                      : `No active policy — bank requires ${insuranceRequirement.coverType} with Loss Payee in favour of ${insuranceRequirement.hypothecationBankName}.`}
+                  </div>
+                )}
                 <div className="mt-3 flex items-start gap-2 text-[10.5px] leading-relaxed text-slate-500">
                   <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden="true" />
                   <span>Consent verified · {memo.memoId} · model estimates are decision support, not a sanction letter.</span>
@@ -671,6 +1156,120 @@ export function BrePackPage() {
               message="AA Bank Summary scope is not active. Readiness score, eligible exposure, matched offers and the BRE recommendation are locked."
             />
           )}
+
+          {/* Bank-insisted insurance requirement editor */}
+          <section className="card overflow-hidden border-sky-200">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 px-5 py-4">
+              <div className="flex items-start gap-3">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-700">
+                  <Umbrella className="h-[18px] w-[18px]" aria-hidden="true" />
+                </span>
+                <div>
+                  <h3 className="text-[14.5px] font-extrabold tracking-tight text-navy-950">Bank-Insisted Insurance Requirement</h3>
+                  <p className="mt-0.5 text-[11.5px] font-medium leading-relaxed text-slate-500">
+                    Select the cover your loan requires. Changes sync immediately to the SME Owner&apos;s Insurance tab.
+                  </p>
+                </div>
+              </div>
+              <Badge tone="emerald" dot className="shrink-0">
+                Live sync
+              </Badge>
+            </div>
+            <div className="space-y-3 p-5">
+              <label className="block">
+                <span className="mb-1 block text-[11px] font-bold text-slate-600">Required cover type (linked to loan)</span>
+                <select
+                  value={insuranceRequirement.coverType}
+                  onChange={(event) =>
+                    void updateInsuranceRequirement({ coverType: event.target.value as InsuranceCoverType })
+                  }
+                  aria-label="Bank-required insurance cover type"
+                  className="field h-10 py-2 text-[12.5px] font-bold"
+                >
+                  <option value="BSUS">BSUS — Bharat Sookshma Udyam Suraksha (up to ₹5 Cr)</option>
+                  <option value="BLUS">BLUS — Bharat Laghu Udyam Suraksha (₹5 Cr–₹50 Cr)</option>
+                </select>
+                <span className="mt-1 block text-[10.5px] leading-relaxed text-slate-500">
+                  {COVER_TYPE_DESCRIPTION[insuranceRequirement.coverType]}
+                </span>
+              </label>
+
+              <label className="block">
+                <span className="mb-1 block text-[11px] font-bold text-slate-600">Hypothecation bank name / Loss Payee</span>
+                <select
+                  value={insuranceRequirement.hypothecationBankName}
+                  onChange={(event) =>
+                    void updateInsuranceRequirement({ hypothecationBankName: event.target.value })
+                  }
+                  aria-label="Hypothecation bank name"
+                  className="field h-10 py-2 text-[12.5px] font-bold"
+                >
+                  {bankOptions.map((bankName) => (
+                    <option key={bankName} value={bankName}>
+                      {bankName}
+                    </option>
+                  ))}
+                </select>
+                <span className="mt-1 block text-[10.5px] leading-relaxed text-slate-500">
+                  Added as the sole Loss Payee in the Bank Hypothecation Clause on the policy schedule.
+                </span>
+              </label>
+
+              <div>
+                <span className="mb-1.5 block text-[11px] font-bold text-slate-600">Required add-ons</span>
+                <div className="flex flex-wrap gap-2">
+                  {INSURANCE_ADDONS.map((addon) => {
+                    const checked = insuranceRequirement.addons.includes(addon);
+                    return (
+                      <label
+                        key={addon}
+                        className={cn(
+                          'inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-2 text-[11.5px] font-bold transition',
+                          checked
+                            ? 'border-navy-200 bg-navy-50 text-navy-900'
+                            : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300',
+                        )}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => handleInsuranceAddonToggle(addon)}
+                          className="h-4 w-4 rounded border-slate-300 accent-emerald-600"
+                        />
+                        {addon}
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="text-[10px] font-extrabold uppercase tracking-[0.1em] text-slate-400">Required clause (Loss Payee)</p>
+                    <p className="mt-1 text-[11.5px] font-extrabold text-navy-950">
+                      {insuranceRequirement.hypothecationBankName} · Loss Payee to the extent of outstanding dues
+                    </p>
+                  </div>
+                  <CopyButton text={insuranceEvaluation.requiredClauseText} compact />
+                </div>
+                <p className="mt-2 text-[10.5px] leading-relaxed text-slate-500">
+                  No claim settlement, cancellation or alteration without prior written consent of {insuranceRequirement.hypothecationBankName}.
+                </p>
+              </div>
+
+              {showRecommendation && (
+                <p className="rounded-xl bg-navy-50/70 px-3.5 py-2.5 text-[10.5px] leading-relaxed text-navy-900">
+                  <strong className="font-extrabold">Asset-size ladder:</strong> {insuranceEvaluation.recommendedCoverReason} Current bank selection:{' '}
+                  <strong className="font-extrabold">{COVER_TYPE_SHORT[insuranceRequirement.coverType]}</strong>.
+                </p>
+              )}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-medium text-slate-400">
+                <span>Synced by {insuranceRequirement.updatedBy}</span>
+                <span>{formatDateTime(insuranceRequirement.updatedAt)}</span>
+              </div>
+            </div>
+          </section>
 
           {/* Stock & DP */}
           {pack.stock ? (
@@ -753,6 +1352,142 @@ export function BrePackPage() {
             <LockedCard
               title="AI Stock Statement & Drawing Power"
               message="Stock Statement & Drawing Power scope not consented by the SME — inventory, margins and drawing power are hidden."
+            />
+          )}
+
+          {/* Verified policy & Bank Hypothecation clause */}
+          {insuranceScope ? (
+            insurancePolicy ? (
+              <section className="card overflow-hidden border-emerald-200">
+                <div className="flex items-start justify-between gap-3 border-b border-slate-100 px-5 py-4">
+                  <div className="flex items-start gap-3">
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+                      <Umbrella className="h-[18px] w-[18px]" aria-hidden="true" />
+                    </span>
+                    <div>
+                      <h3 className="text-[14.5px] font-extrabold tracking-tight text-navy-950">Verified Policy &amp; Bank Hypothecation Clause</h3>
+                      <p className="mt-0.5 text-[11.5px] font-medium leading-relaxed text-slate-500">
+                        Consented policy record · sum insured vs live stock · Loss Payee status
+                      </p>
+                    </div>
+                  </div>
+                  <Badge
+                    tone={insuranceSummary.tone === 'emerald' ? 'emerald' : insuranceSummary.tone === 'amber' ? 'amber' : 'red'}
+                    dot
+                    className="shrink-0"
+                  >
+                    {insuranceSummary.label}
+                  </Badge>
+                </div>
+                <div className="space-y-3 p-5">
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <p className="text-[12.5px] font-extrabold text-navy-950">{insurancePolicy.planName}</p>
+                        <p className="mt-0.5 text-[11px] font-semibold text-slate-500">
+                          {insurancePolicy.insurerName} · Policy No. <span className="font-mono text-navy-950">{insurancePolicy.policyNumber}</span>
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <Badge tone="navy">{insurancePolicy.coverType}</Badge>
+                        <Badge tone={insurancePolicy.source === 'marketplace' ? 'emerald' : 'sky'}>
+                          {insurancePolicy.source === 'marketplace' ? 'sme.bom.ae marketplace' : 'Uploaded policy'}
+                        </Badge>
+                      </div>
+                    </div>
+                    <div className="mt-3 grid grid-cols-2 gap-2.5">
+                      <SmallStat label="Sum insured" value={formatLakhs(insurancePolicy.sumInsuredLakhs)} hint={`Live stock ${formatLakhs(insuranceEvaluation.stockValueLakhs)}`} />
+                      <SmallStat label="Annual premium" value={`₹${formatNumberIN(insurancePolicy.annualPremiumRupees, 0)}`} />
+                      <SmallStat
+                        label="Renewal"
+                        value={formatDate(insurancePolicy.renewalDate)}
+                        hint={insuranceEvaluation.policyStatus === 'expired' ? 'Expired — renew now' : `${insuranceEvaluation.daysToRenewal} day(s) remaining`}
+                      />
+                      <SmallStat
+                        label="Coverage check"
+                        value={insuranceEvaluation.coverageStatus === 'adequate' ? 'Adequate' : insuranceEvaluation.coverageStatus === 'minor_underinsurance' ? 'BSUS 15% waiver' : 'Underinsured'}
+                        hint={insuranceEvaluation.shortfallPct > 0 ? `${formatNumberIN(insuranceEvaluation.shortfallPct, 1)}% shortfall · ${formatLakhs(insuranceEvaluation.shortfallLakhs)}` : 'Covers live stock'}
+                      />
+                    </div>
+                    <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[9.5px] font-extrabold uppercase tracking-[0.1em] text-slate-400">Add-ons</span>
+                      {insurancePolicy.addons.length > 0 ? (
+                        insurancePolicy.addons.map((addon) => (
+                          <Badge key={addon} tone="navy">
+                            {addon}
+                          </Badge>
+                        ))
+                      ) : (
+                        <span className="text-[10.5px] font-medium text-slate-500">None</span>
+                      )}
+                      {insuranceEvaluation.missingAddons.length > 0 && (
+                        <Badge tone="amber">Missing: {insuranceEvaluation.missingAddons.join(', ')}</Badge>
+                      )}
+                    </div>
+                    <p
+                      className={cn(
+                        'mt-3 rounded-xl border px-3 py-2.5 text-[11px] leading-relaxed',
+                        insuranceEvaluation.coverageStatus === 'adequate'
+                          ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+                          : insuranceEvaluation.coverageStatus === 'minor_underinsurance'
+                            ? 'border-amber-200 bg-amber-50/70 text-amber-950'
+                            : 'border-red-200 bg-red-50/70 text-red-950',
+                      )}
+                    >
+                      {insuranceEvaluation.underinsuranceMessage}
+                    </p>
+                  </div>
+
+                  <div
+                    className={cn(
+                      'rounded-2xl border p-4',
+                      insuranceEvaluation.clauseStatus === 'active'
+                        ? 'border-emerald-200 bg-emerald-50/60'
+                        : 'border-amber-200 bg-amber-50/70',
+                    )}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <p className="text-[10px] font-extrabold uppercase tracking-[0.1em] text-slate-500">Bank Hypothecation Clause (Loss Payee)</p>
+                        <p className="mt-1 text-[12px] font-extrabold text-navy-950">{insuranceEvaluation.clauseMessage}</p>
+                      </div>
+                      <Badge tone={insuranceEvaluation.clauseStatus === 'active' ? 'emerald' : 'amber'} dot className="shrink-0">
+                        {insuranceEvaluation.clauseStatus === 'active' ? 'Clause active' : insuranceEvaluation.clauseStatus === 'needs_update' ? 'Update required' : 'Clause missing'}
+                      </Badge>
+                    </div>
+                    <pre className="mt-2.5 whitespace-pre-wrap rounded-xl border border-slate-200/80 bg-white/85 px-3.5 py-3 font-sans text-[10.5px] leading-relaxed text-slate-700">
+                      {insurancePolicy.hypothecation.text}
+                    </pre>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-3.5 py-2.5">
+                    <div className="min-w-0">
+                      <p className="text-[9.5px] font-extrabold uppercase tracking-[0.1em] text-slate-400">Policy SHA-256 verification hash</p>
+                      <p className="mt-0.5 break-all font-mono text-[10px] text-slate-600">{insurancePolicy.verificationHash}</p>
+                    </div>
+                    <CopyButton text={insurancePolicy.verificationHash} compact className="shrink-0" />
+                  </div>
+                </div>
+              </section>
+            ) : (
+              <section className="card flex items-start gap-3.5 border-amber-200 p-5">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-700">
+                  <Umbrella className="h-[18px] w-[18px]" aria-hidden="true" />
+                </span>
+                <div>
+                  <h3 className="text-[14px] font-extrabold tracking-tight text-navy-950">Insurance policy &amp; Bank Hypothecation clause</h3>
+                  <p className="mt-1 text-[12px] leading-relaxed text-slate-600">
+                    Insurance scope is consented, but no active policy is on file yet. The SME must activate a plan published for{' '}
+                    <strong className="font-bold text-navy-950">{insuranceRequirement.coverType}</strong> or upload the existing policy with a Loss Payee clause in favour of{' '}
+                    <strong className="font-bold text-navy-950">{insuranceRequirement.hypothecationBankName}</strong>.
+                  </p>
+                </div>
+              </section>
+            )
+          ) : (
+            <LockedCard
+              title="Insurance policy & Bank Hypothecation clause"
+              message="Insurance & Bank Hypothecation scope not consented by the SME — policy details, sum insured, renewal status and Loss Payee clause are hidden."
             />
           )}
 

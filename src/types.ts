@@ -9,13 +9,15 @@ export type PageId =
   | 'credit'
   | 'consents'
   | 'compliance'
+  | 'insurance'
+  | 'contact-desk'
   | 'ca-workbench'
   | 'bre-pack'
   | 'lender-data-room'
   | 'lender-memo'
   | 'verifier-queue';
 
-export type ProfileId = 'apex' | 'metro';
+export type ProfileId = string;
 
 export type DocCategory =
   | 'GSTR-1'
@@ -28,7 +30,8 @@ export type DocCategory =
   | 'Land Patta / Title Deed'
   | 'Lease / Rent Agreement'
   | 'Shop / Municipal Trade License'
-  | 'Asset & Liability Statement';
+  | 'Asset & Liability Statement'
+  | 'Insurance Policy';
 
 export type DocSource = 'upload' | 'entitylocker' | 'gstn' | 'demo';
 
@@ -56,7 +59,23 @@ export interface VaultDocument {
   govVerifiedBy?: string;
   govRegistryRef?: string;
   govStampHash?: string;
+  /** Registry rejection / flag with reason (rejected records stay unverified). */
+  govRejected?: boolean;
+  govRejectedAt?: string;
+  govRejectedBy?: string;
+  govRejectionCode?: RegistryRejectionCode;
+  govRejectionReason?: string;
+  govRejectionNote?: string;
+  /** Set when the SME uploads a corrected replacement record for the same category. */
+  govRejectionResolvedByDocId?: string;
 }
+
+export type RegistryRejectionCode =
+  | 'blurry_scan'
+  | 'owner_name_mismatch'
+  | 'expired_trade_license'
+  | 'details_mismatch'
+  | 'other';
 
 export type ConsentScopeId =
   | 'gst'
@@ -65,7 +84,8 @@ export type ConsentScopeId =
   | 'aa'
   | 'udyam'
   | 'collateral'
-  | 'stock';
+  | 'stock'
+  | 'insurance';
 
 export type ConsentExpiryOption = '24h' | '7d' | '30d';
 
@@ -108,7 +128,21 @@ export type AuditAction =
   | 'itr_parsed'
   | 'stock_updated'
   | 'al_statement_updated'
-  | 'business_profile_updated';
+  | 'business_profile_updated'
+  | 'insurance_requirement_updated'
+  | 'insurance_policy_activated'
+  | 'insurance_policy_uploaded'
+  | 'contact_message_sent'
+  | 'business_created'
+  | 'vault_restored'
+  | 'ca_bank_certificate_certified'
+  | 'ca_query_raised'
+  | 'bank_query_raised'
+  | 'clarification_resolved'
+  | 'ca_checklist_updated'
+  | 'sanction_decision_recorded'
+  | 'cersai_readiness_updated'
+  | 'registry_rejected';
 
 export interface AuditEvent {
   id: string;
@@ -295,6 +329,196 @@ export interface CaCertification {
   financialYear: string;
 }
 
+/* ---------- CA Bank Certificates, CMA Desk, queries & checklists ---------- */
+
+export type CaBankCertificateType =
+  | 'audited_bs_pl'
+  | 'net_worth'
+  | 'turnover'
+  | 'cma_projection';
+
+export interface CaBankCertificate {
+  type: CaBankCertificateType;
+  label: string;
+  udin: string;
+  stampHash: string;
+  statementHash: string;
+  certifiedAt: string;
+  certifiedBy: string;
+  caName: string;
+  caFirm: string;
+  membershipNo: string;
+  financialYear: string;
+  summary: string;
+  figures: Array<{ label: string; value: string }>;
+}
+
+export type ClarificationSource = 'ca' | 'bank';
+
+export type ClarificationCategory = 'missing_bills' | 'gst_bank_gap' | 'document' | 'insurance' | 'other';
+
+export interface ClarificationRequest {
+  id: string;
+  source: ClarificationSource;
+  category: ClarificationCategory;
+  subject: string;
+  detail: string;
+  requestedBy: string;
+  organization: string;
+  requestedAt: string;
+  status: 'open' | 'resolved';
+  resolvedAt?: string;
+  resolvedBy?: string;
+  resolutionNote?: string;
+  token: string;
+  contactActivityId?: string;
+}
+
+export type StatutoryChecklistId = 'tax_audit_3cd' | 'gstr_9' | 'roc_mca';
+
+export interface StatutoryChecklistItem {
+  id: StatutoryChecklistId;
+  label: string;
+  description: string;
+  applicable: boolean;
+  done: boolean;
+  completedAt?: string;
+  updatedBy?: string;
+}
+
+/* ---------- BRE sanction decision & CERSAI ---------- */
+
+export type BreDecisionType = 'in_principle_sanction' | 'hold' | 'query_raised';
+
+export interface BreSanctionDecision {
+  id: string;
+  decision: BreDecisionType;
+  lenderId: string;
+  lenderName: string;
+  officer: string;
+  decidedAt: string;
+  amountLakhs?: number;
+  notes: string;
+  reference: string;
+  token: string;
+  clarificationId?: string;
+}
+
+export type CersaiStepId =
+  | 'collateral_documents_collected'
+  | 'registry_verification_complete'
+  | 'charge_holder_consent'
+  | 'cersai_filing_acknowledged';
+
+export interface CersaiState {
+  steps: Record<CersaiStepId, boolean>;
+  updatedAt?: string;
+  updatedBy?: string;
+  note?: string;
+}
+
+/* ---------- Insurance & Contact Desk ---------- */
+
+export type InsuranceCoverType = 'BSUS' | 'BLUS';
+
+export type InsuranceAddon = 'Burglary' | 'Machinery Breakdown';
+
+export type InsurerCategory = 'bank_recommended' | 'psu' | 'private';
+
+export interface InsuranceRequirement {
+  coverType: InsuranceCoverType;
+  hypothecationBankName: string;
+  addons: InsuranceAddon[];
+  loanFacility: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface InsuranceHypothecationClause {
+  included: boolean;
+  bankName: string;
+  lossPayee: string;
+  text: string;
+}
+
+export interface InsurancePolicyFile {
+  name: string;
+  size: number;
+  mimeType: string;
+  sha256: string;
+  hasBlob: boolean;
+}
+
+export interface InsurancePolicy {
+  id: string;
+  source: 'marketplace' | 'upload';
+  planId?: string;
+  planName: string;
+  insurerName: string;
+  insurerShort: string;
+  insurerCategory: InsurerCategory;
+  coverType: InsuranceCoverType;
+  policyNumber: string;
+  /** Sum insured in ₹ Lakhs. */
+  sumInsuredLakhs: number;
+  /** Annual premium in ₹. */
+  annualPremiumRupees: number;
+  addons: InsuranceAddon[];
+  startDate: string;
+  renewalDate: string;
+  activatedAt: string;
+  verificationHash: string;
+  file?: InsurancePolicyFile;
+  hypothecation: InsuranceHypothecationClause;
+  docId?: string;
+}
+
+export interface InsuranceState {
+  requirement: InsuranceRequirement;
+  policy?: InsurancePolicy;
+}
+
+export interface InsuranceEvaluation {
+  stockValueLakhs: number;
+  fixedAssetsLakhs: number;
+  insurableAssetsLakhs: number;
+  recommendedCoverType: InsuranceCoverType;
+  recommendedCoverReason: string;
+  requirement: InsuranceRequirement;
+  requiredClauseText: string;
+  policy?: InsurancePolicy;
+  policyStatus: 'none' | 'active' | 'renewal_due' | 'expired';
+  daysToRenewal: number;
+  renewalFlag: boolean;
+  clauseStatus: 'missing' | 'needs_update' | 'active';
+  clauseMessage: string;
+  coverageStatus: 'no_policy' | 'adequate' | 'minor_underinsurance' | 'underinsured';
+  shortfallPct: number;
+  shortfallLakhs: number;
+  bsusWaiverApplied: boolean;
+  underinsuranceMessage: string;
+  coverTypeMismatch: boolean;
+  missingAddons: InsuranceAddon[];
+  requirementAligned: boolean;
+}
+
+export type ContactChannel = 'ca' | 'bank' | 'insurer';
+
+export interface ContactActivity {
+  id: string;
+  timestamp: string;
+  channel: ContactChannel;
+  recipientName: string;
+  recipientEmail: string;
+  organization: string;
+  subject: string;
+  body: string;
+  status: 'sent_sandbox' | 'received_sandbox';
+  direction?: 'outgoing' | 'incoming';
+  relatedClarificationId?: string;
+  token: string;
+}
+
 export interface Profile {
   id: ProfileId;
   name: string;
@@ -326,6 +550,15 @@ export interface Profile {
   itrJson?: ItrJsonSummary;
   assetLiability: AssetLiabilityItem[];
   stockStatement: StockStatement;
+  insurance: InsuranceState;
+  contactActivity: ContactActivity[];
+  caBankCertificates: CaBankCertificate[];
+  clarifications: ClarificationRequest[];
+  statutoryChecklist: StatutoryChecklistItem[];
+  breDecisions: BreSanctionDecision[];
+  cersai: CersaiState;
+  /** True for seeded demo profiles (Apex / Metro); real businesses are false. */
+  isDemo?: boolean;
   createdAt: string;
 }
 
@@ -334,6 +567,10 @@ export interface AppState {
   activeProfileId: ProfileId;
   profiles: Record<ProfileId, Profile>;
   activeLenderId: string;
+  /** Sandbox publisher switches for insurer plans on sme.bom.ae (planId -> published). */
+  publishedInsurancePlans: Record<string, boolean>;
+  /** Production auth preview: when true, the app requires role login before showing a workspace. */
+  roleLoginLocked: boolean;
 }
 
 export interface AppSettings {

@@ -37,6 +37,7 @@ function defaultPeriod(category: DocCategory, periods: ReturnType<typeof getPeri
     case 'Lease / Rent Agreement':
       return 'Registered';
     case 'Shop / Municipal Trade License':
+    case 'Insurance Policy':
       return periods.fy;
   }
 }

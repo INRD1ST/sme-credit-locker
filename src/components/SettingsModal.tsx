@@ -1,14 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
+  FileJson,
   KeyRound,
   Loader2,
   ShieldCheck,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { FIREWORKS_MODEL, FIREWORKS_URL } from '../data/catalog';
@@ -16,12 +19,26 @@ import { testFireworksConnection } from '../lib/fireworks';
 import { Button, Modal, Toggle } from './ui';
 
 export function SettingsModal() {
-  const { settingsOpen, closeSettings, settings, saveSettings, clearApiKey, proxyAvailable } = useApp();
+  const {
+    state,
+    settingsOpen,
+    closeSettings,
+    settings,
+    saveSettings,
+    clearApiKey,
+    proxyAvailable,
+    downloadVaultBackup,
+    restoreVaultBackup,
+  } = useApp();
   const [apiKey, setApiKey] = useState(settings.fireworksApiKey);
   const [showKey, setShowKey] = useState(false);
   const [remember, setRemember] = useState(settings.rememberKey);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [backupMessage, setBackupMessage] = useState<{ ok: boolean; message: string } | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (settingsOpen) {
@@ -30,8 +47,55 @@ export function SettingsModal() {
       setShowKey(false);
       setTestResult(null);
       setTesting(false);
+      setBackupBusy(false);
+      setRestoreBusy(false);
+      setBackupMessage(null);
+      if (restoreInputRef.current) restoreInputRef.current.value = '';
     }
   }, [settingsOpen, settings.fireworksApiKey, settings.rememberKey]);
+
+  const handleDownloadBackup = async () => {
+    setBackupBusy(true);
+    setBackupMessage(null);
+    try {
+      const result = await downloadVaultBackup();
+      if (!result.ok) {
+        setBackupMessage({ ok: false, message: result.error ?? 'Could not download the vault backup.' });
+      } else {
+        setBackupMessage({
+          ok: true,
+          message: `Backup downloaded${result.fileName ? ` as ${result.fileName}` : ''}. Keep the .json file safe — it contains your entire locker.`,
+        });
+      }
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreFile = async (file: File) => {
+    setRestoreBusy(true);
+    setBackupMessage(null);
+    try {
+      const text = await file.text();
+      const result = await restoreVaultBackup(text);
+      if (!result.ok) {
+        setBackupMessage({ ok: false, message: result.error ?? 'Could not restore this backup file.' });
+      } else {
+        setBackupMessage({
+          ok: true,
+          message: `Vault restored — ${result.profiles ?? 0} business profile(s) loaded.`,
+        });
+      }
+    } catch (error) {
+      setBackupMessage({
+        ok: false,
+        message: error instanceof Error ? `Could not read the backup file: ${error.message}` : 'Could not read the backup file.',
+      });
+    } finally {
+      setRestoreBusy(false);
+      if (restoreInputRef.current) restoreInputRef.current.value = '';
+    }
+  };
 
   const handleTest = async () => {
     const key = apiKey.trim();
@@ -210,6 +274,76 @@ export function SettingsModal() {
             <span className="break-words">{testResult.message}</span>
           </div>
         )}
+
+        {/* Vault backup & restore */}
+        <div className="rounded-2xl border border-slate-200 p-4">
+          <div className="flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100">
+              <FileJson className="h-[18px] w-[18px]" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[13px] font-extrabold text-navy-950">Vault Backup &amp; Restore</p>
+              <p className="mt-1 text-[11.5px] leading-relaxed text-slate-500">
+                Save your entire locker — all business profiles, documents, hashes, consents, insurance, CA/Bank workflow data and uploaded original files — as a single .json backup, then restore it on another device or browser.
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-3.5 flex flex-wrap items-center gap-2">
+            <Button variant="emerald" onClick={() => void handleDownloadBackup()} disabled={backupBusy || restoreBusy}>
+              {backupBusy ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Download className="h-4 w-4" aria-hidden="true" />
+              )}
+              {backupBusy ? 'Preparing backup…' : 'Download Vault Backup (.json)'}
+            </Button>
+            <Button variant="secondary" onClick={() => restoreInputRef.current?.click()} disabled={restoreBusy || backupBusy}>
+              {restoreBusy ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Upload className="h-4 w-4" aria-hidden="true" />
+              )}
+              {restoreBusy ? 'Restoring vault…' : 'Restore Vault Backup'}
+            </Button>
+            <input
+              ref={restoreInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="sr-only"
+              aria-label="Restore Vault Backup file"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) void handleRestoreFile(file);
+              }}
+            />
+            <span className="text-[10.5px] font-medium text-slate-400">
+              {Object.keys(state.profiles).length} business profile{Object.keys(state.profiles).length === 1 ? '' : 's'} in this locker
+            </span>
+          </div>
+
+          {backupMessage && (
+            <div
+              className={
+                backupMessage.ok
+                  ? 'mt-3 flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-[11.5px] font-semibold leading-relaxed text-emerald-800'
+                  : 'mt-3 flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-[11.5px] font-semibold leading-relaxed text-red-800'
+              }
+              role="status"
+            >
+              {backupMessage.ok ? (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              ) : (
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              )}
+              <span className="break-words">{backupMessage.message}</span>
+            </div>
+          )}
+
+          <p className="mt-2.5 text-[10.5px] leading-relaxed text-slate-400">
+            Restoring replaces the current vault in this browser with the backup contents (including original uploaded file blobs stored in IndexedDB). The backup JSON is not encrypted — store it securely.
+          </p>
+        </div>
       </div>
     </Modal>
   );

@@ -59,6 +59,20 @@ const ACTION_TONES: Record<AuditAction, BadgeTone> = {
   stock_updated: 'violet',
   al_statement_updated: 'navy',
   business_profile_updated: 'slate',
+  insurance_requirement_updated: 'sky',
+  insurance_policy_activated: 'emerald',
+  insurance_policy_uploaded: 'emerald',
+  contact_message_sent: 'violet',
+  business_created: 'emerald',
+  vault_restored: 'sky',
+  ca_bank_certificate_certified: 'emerald',
+  ca_query_raised: 'amber',
+  bank_query_raised: 'amber',
+  clarification_resolved: 'emerald',
+  ca_checklist_updated: 'navy',
+  sanction_decision_recorded: 'emerald',
+  cersai_readiness_updated: 'sky',
+  registry_rejected: 'red',
 };
 
 function actionLabel(action: string): string {

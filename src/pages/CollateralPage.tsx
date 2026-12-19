@@ -20,7 +20,12 @@ import {
   REGISTRY_DOC_CATEGORIES,
 } from '../data/catalog';
 import {
+  activeRegistryRejection,
+  rejectionFixInstruction,
+} from '../lib/registry';
+import {
   formatDate,
+  formatDateTime,
   formatLakhs,
   formatNumberIN,
   makeId,
@@ -54,7 +59,10 @@ export function CollateralPage() {
   );
   const registryDocs = offlineDocs.filter((doc) => REGISTRY_DOC_CATEGORIES.includes(doc.category));
   const govVerifiedCount = registryDocs.filter((doc) => doc.govVerified).length;
-  const pendingCount = registryDocs.length - govVerifiedCount;
+  const rejectedDocs = registryDocs.filter((doc) => activeRegistryRejection(doc));
+  const pendingCount = registryDocs.filter(
+    (doc) => !doc.govVerified && !doc.govRejected,
+  ).length;
 
   const totalAssets = round2(
     draft.filter((item) => item.type === 'asset').reduce((total, item) => total + (Number(item.value) || 0), 0),
@@ -108,11 +116,12 @@ export function CollateralPage() {
       </div>
 
       {/* Stats */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
         {[
           { label: 'Physical records', value: String(offlineDocs.length), hint: 'Offline collateral + A&L', icon: Building2, tone: 'bg-navy-50 text-navy-800' },
           { label: 'Gov-Verified', value: String(govVerifiedCount), hint: 'Registry stamp attached', icon: BadgeCheck, tone: 'bg-emerald-50 text-emerald-700' },
           { label: 'Registry pending', value: String(pendingCount), hint: 'In verifier queue', icon: Clock, tone: pendingCount > 0 ? 'bg-amber-50 text-amber-700' : 'bg-slate-100 text-slate-500' },
+          { label: 'Flagged / Rejected', value: String(rejectedDocs.length), hint: rejectedDocs.length > 0 ? 'Fix & re-upload required' : 'No rejected records', icon: AlertTriangle, tone: rejectedDocs.length > 0 ? 'bg-red-50 text-red-700' : 'bg-slate-100 text-slate-500' },
           { label: 'A&L Net Worth (live)', value: formatLakhs(netWorth), hint: 'Total assets − total liabilities', icon: Landmark, tone: netWorth >= 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700' },
         ].map((stat) => {
           const Icon = stat.icon;
@@ -162,12 +171,31 @@ export function CollateralPage() {
             {offlineDocs.map((doc) => {
               const isRegistry = REGISTRY_DOC_CATEGORIES.includes(doc.category);
               const isAl = doc.category === 'Asset & Liability Statement';
+              const rejectedActive = isRegistry && activeRegistryRejection(doc);
+              const rejectedResolved = isRegistry && Boolean(doc.govRejected && doc.govRejectionResolvedByDocId);
               return (
-                <article key={doc.id} className="flex flex-col rounded-2xl border border-slate-200 bg-white p-4 transition hover:border-navy-200 hover:shadow-card">
+                <article
+                  key={doc.id}
+                  className={cn(
+                    'flex flex-col rounded-2xl border bg-white p-4 transition hover:shadow-card',
+                    rejectedActive
+                      ? 'border-red-300 ring-1 ring-red-200'
+                      : 'border-slate-200 hover:border-navy-200',
+                  )}
+                >
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex min-w-0 items-start gap-3">
-                      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-navy-50 text-navy-800">
-                        <FileText className="h-[18px] w-[18px]" aria-hidden="true" />
+                      <span
+                        className={cn(
+                          'flex h-10 w-10 shrink-0 items-center justify-center rounded-xl',
+                          rejectedActive ? 'bg-red-50 text-red-700' : 'bg-navy-50 text-navy-800',
+                        )}
+                      >
+                        {rejectedActive ? (
+                          <AlertTriangle className="h-[18px] w-[18px]" aria-hidden="true" />
+                        ) : (
+                          <FileText className="h-[18px] w-[18px]" aria-hidden="true" />
+                        )}
                       </span>
                       <div className="min-w-0">
                         <p className="text-[10px] font-extrabold uppercase tracking-[0.1em] text-slate-400">{doc.category}</p>
@@ -189,6 +217,14 @@ export function CollateralPage() {
                         <Badge tone="emerald" className="shrink-0">
                           <BadgeCheck className="h-3.5 w-3.5" aria-hidden="true" />
                           Gov-Verified
+                        </Badge>
+                      ) : rejectedActive ? (
+                        <Badge tone="red" dot className="shrink-0">
+                          Registry rejected
+                        </Badge>
+                      ) : rejectedResolved ? (
+                        <Badge tone="slate" dot className="shrink-0">
+                          Replaced
                         </Badge>
                       ) : (
                         <Badge tone="amber" dot className="shrink-0">
@@ -223,7 +259,41 @@ export function CollateralPage() {
                       <span className="font-medium text-emerald-700/70">· {doc.govVerifiedAt ? formatDate(doc.govVerifiedAt) : ''} · {doc.govVerifiedBy}</span>
                     </p>
                   )}
-                  {isRegistry && !doc.govVerified && (
+                  {rejectedActive && (
+                    <div className="mt-3 rounded-xl border border-red-200 bg-red-50/80 px-3.5 py-3 text-[11px] leading-relaxed text-red-950" role="alert">
+                      <p className="flex items-start gap-2 font-extrabold">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+                        <span>Registry verification rejected — {doc.govRejectionReason ?? 'Flagged by verifier'}</span>
+                      </p>
+                      {doc.govRejectionNote && (
+                        <p className="mt-1.5 pl-6 text-[11px] text-red-900">
+                          Verifier note: “{doc.govRejectionNote}”
+                        </p>
+                      )}
+                      <p className="mt-1.5 pl-6 text-[11px] font-semibold text-red-900">
+                        <strong className="font-extrabold">How to fix:</strong> {rejectionFixInstruction(doc.govRejectionCode)}
+                      </p>
+                      <p className="mt-1.5 pl-6 text-[10px] font-medium text-red-800/70">
+                        {doc.govRejectedBy} · {doc.govRejectedAt ? formatDateTime(doc.govRejectedAt) : ''}
+                      </p>
+                      <Button
+                        variant="danger"
+                        size="sm"
+                        className="mt-2.5 ml-6"
+                        onClick={() => setUploadOpen(true)}
+                      >
+                        <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                        Upload corrected record
+                      </Button>
+                    </div>
+                  )}
+                  {rejectedResolved && (
+                    <p className="mt-2.5 flex items-start gap-1.5 text-[11px] font-medium leading-relaxed text-slate-500">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                      Earlier rejection ({doc.govRejectionReason ?? 'flagged'}) was resolved by a corrected upload — retained for audit history.
+                    </p>
+                  )}
+                  {isRegistry && !doc.govVerified && !doc.govRejected && (
                     <p className="mt-2.5 flex items-start gap-1.5 text-[11px] font-medium leading-relaxed text-amber-800">
                       <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                       In the Government / Registry Verifier queue — switch role to stamp registry verification.

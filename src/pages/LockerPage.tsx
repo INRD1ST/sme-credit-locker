@@ -57,9 +57,11 @@ export function LockerPage() {
   const [editorOpen, setEditorOpen] = useState(false);
   const [selectedDoc, setSelectedDoc] = useState<VaultDocument | null>(null);
 
-  const otherProfile = state.profiles[profile.id === 'apex' ? 'metro' : 'apex'];
-  const otherScore = useMemo(() => computeAnalytics(otherProfile, now).score.total, [otherProfile, now]);
-  const profileOrder: ProfileId[] = ['apex', 'metro'];
+  const profileOrder: ProfileId[] = useMemo(() => {
+    const ids = Object.keys(state.profiles);
+    const demoFirst = ['apex', 'metro'].filter((id) => ids.includes(id));
+    return [...demoFirst, ...ids.filter((id) => !demoFirst.includes(id))];
+  }, [state.profiles]);
 
   const verifiedDocs = profile.docs.filter((doc) => doc.verified);
   const reviewDocs = profile.docs.filter((doc) => doc.health === 'review');
@@ -98,18 +100,21 @@ export function LockerPage() {
       <section>
         <div className="mb-2.5 flex flex-wrap items-end justify-between gap-2">
           <div>
-            <h2 className="text-[15px] font-extrabold tracking-tight text-navy-950">1-click demo profiles</h2>
+            <h2 className="text-[15px] font-extrabold tracking-tight text-navy-950">1-click demo &amp; business profiles</h2>
             <p className="mt-0.5 text-[12px] font-medium text-slate-500">
-              Two realistic Indian SME profiles — switch instantly and watch the vault, ratios, scores and lender offers recalculate.
+              Two realistic seeded Indian SME profiles plus any real businesses you add — switch instantly and watch the vault, ratios, scores and lender offers recalculate.
             </p>
           </div>
-          <span className="text-[10.5px] font-bold uppercase tracking-[0.1em] text-slate-400">Demo data · sandbox</span>
+          <span className="text-[10.5px] font-bold uppercase tracking-[0.1em] text-slate-400">
+            {Object.values(state.profiles).some((item) => !item.isDemo) ? 'Demo + real businesses' : 'Demo data · sandbox'}
+          </span>
         </div>
         <div className="grid gap-3 md:grid-cols-2">
           {profileOrder.map((id) => {
             const item = state.profiles[id];
+            if (!item) return null;
             const selected = item.id === profile.id;
-            const score = selected ? analytics.score.total : otherScore;
+            const score = selected ? analytics.score.total : computeAnalytics(item, now).score.total;
             const strong = score >= 75;
             return (
               <button

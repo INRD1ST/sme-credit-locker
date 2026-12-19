@@ -21,7 +21,7 @@ export const ROLE_HOME_PAGE: Record<Role, PageId> = {
 };
 
 export const ROLE_ALLOWED_PAGES: Record<Role, PageId[]> = {
-  sme: ['overview', 'locker', 'collateral', 'stock-dp', 'reconciler', 'credit', 'consents', 'compliance'],
+  sme: ['overview', 'locker', 'collateral', 'stock-dp', 'reconciler', 'credit', 'consents', 'compliance', 'insurance', 'contact-desk'],
   ca: ['ca-workbench'],
   lender: ['bre-pack', 'lender-data-room', 'lender-memo'],
   verifier: ['verifier-queue'],

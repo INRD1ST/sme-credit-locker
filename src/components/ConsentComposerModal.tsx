@@ -10,6 +10,7 @@ import {
   Receipt,
   Scale,
   ShieldCheck,
+  Umbrella,
   Unlock,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -32,6 +33,7 @@ const SCOPE_ICONS: Record<ConsentScopeId, ComponentType<{ className?: string }>>
   udyam: ShieldCheck,
   collateral: Building2,
   stock: Package,
+  insurance: Umbrella,
 };
 
 const EXPIRY_OPTIONS: Array<{ id: ConsentExpiryOption; label: string; hint: string }> = [
@@ -40,7 +42,7 @@ const EXPIRY_OPTIONS: Array<{ id: ConsentExpiryOption; label: string; hint: stri
   { id: '30d', label: '30 days', hint: 'Extended review' },
 ];
 
-const DEFAULT_SCOPES: ConsentScopeId[] = ['gst', 'itr', 'financials', 'aa', 'collateral', 'stock'];
+const DEFAULT_SCOPES: ConsentScopeId[] = ['gst', 'itr', 'financials', 'aa', 'collateral', 'stock', 'insurance'];
 
 export function ConsentComposerModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { profile, consentPrefillLender, createConsent } = useApp();
@@ -72,6 +74,7 @@ export function ConsentComposerModal({ open, onClose }: { open: boolean; onClose
       udyam: 0,
       collateral: 0,
       stock: 0,
+      insurance: 0,
     };
     profile.docs.forEach((doc) => {
       counts[categoryToScope(doc.category)] += 1;
@@ -243,6 +246,7 @@ export function ConsentComposerModal({ open, onClose }: { open: boolean; onClose
                       {scope.id === 'aa' && <Badge tone="amber">Sensitive</Badge>}
                       {scope.id === 'stock' && <Badge tone="navy">Feeds BRE Pack</Badge>}
                       {scope.id === 'collateral' && <Badge tone="amber">Sensitive</Badge>}
+                      {scope.id === 'insurance' && <Badge tone="navy">Feeds BRE Pack</Badge>}
                     </span>
                     <span className="mt-0.5 block text-[11.5px] leading-relaxed text-slate-500">{scope.description}</span>
                     <span className="mt-1 block text-[10.5px] font-bold text-slate-400">
