@@ -1,0 +1,664 @@
+import type { ComponentType } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  ArrowUpRight,
+  CalendarDays,
+  CheckCircle2,
+  Clock,
+  Download,
+  FileText,
+  Landmark,
+  Lock,
+  PiggyBank,
+  Receipt,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react';
+import { useApp } from '../context/AppContext';
+import { CORE_DOC_CATEGORIES, getLender, getScope } from '../data/catalog';
+import {
+  formatCountdown,
+  formatDate,
+  formatExpiryRemaining,
+  formatLakhs,
+  formatPct,
+  formatRatioPlain,
+  getConsentStatus,
+  getDaysUntil,
+  getFinancialYearLabel,
+  getGreeting,
+} from '../lib/format';
+import type { PageId, RedFlag } from '../types';
+import { CashflowChart } from '../components/CashflowChart';
+import { Badge, Button, ScoreGauge, cn } from '../components/ui';
+
+interface ActionItem {
+  title: string;
+  description: string;
+  cta: string;
+  onClick: () => void;
+  icon: ComponentType<{ className?: string }>;
+  tone: 'emerald' | 'amber' | 'navy' | 'red';
+}
+
+function pageForFlag(flag: RedFlag): PageId {
+  if (flag.area === 'gst') return 'reconciler';
+  if (flag.area === 'compliance') return 'compliance';
+  if (flag.area === 'documents') return 'locker';
+  return 'credit';
+}
+
+function flagIcon(flag: RedFlag): ComponentType<{ className?: string }> {
+  if (flag.area === 'gst') return Landmark;
+  if (flag.area === 'compliance') return Receipt;
+  if (flag.area === 'documents') return FileText;
+  return ShieldCheck;
+}
+
+export function OverviewPage() {
+  const {
+    profile,
+    analytics,
+    now,
+    navigate,
+    openExport,
+    openConsentComposer,
+    previewAsLender,
+  } = useApp();
+  const { metrics, score, exposure, offers, redFlags, compliance, taxSummary } = analytics;
+  const fin = profile.financials;
+
+  const activeConsents = profile.consents
+    .filter((consent) => getConsentStatus(consent, now) === 'active')
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  const verifiedDocs = profile.docs.filter((doc) => doc.verified);
+  const reviewDocs = profile.docs.filter((doc) => doc.health === 'review');
+  const verifiedCategories = new Set(verifiedDocs.map((doc) => doc.category));
+  const missingDocs = CORE_DOC_CATEGORIES.filter((category) => !verifiedCategories.has(category));
+  const nextFiling = compliance.nextFiling;
+  const nextDays = nextFiling ? getDaysUntil(nextFiling.dueDate, now) : null;
+  const unpaidFilings = profile.filings
+    .filter((filing) => filing.status === 'unpaid')
+    .sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())
+    .slice(0, 3);
+
+  const topFlag = redFlags[0];
+  const topOffer = offers[0];
+
+  const actions: ActionItem[] = [];
+  if (redFlags.length > 0) {
+    redFlags.slice(0, 3).forEach((flag) => {
+      actions.push({
+        title: flag.title,
+        description: flag.fix,
+        cta: flag.area === 'documents' ? 'Open locker' : flag.area === 'compliance' ? 'Open copilot' : flag.area === 'gst' ? 'Reconcile' : 'Open shield',
+        onClick: () => navigate(pageForFlag(flag)),
+        icon: flagIcon(flag),
+        tone: flag.severity === 'critical' || flag.severity === 'high' ? 'red' : 'amber',
+      });
+    });
+  } else {
+    if (nextFiling && nextDays !== null) {
+      actions.push({
+        title: `Pay ${nextFiling.type} for ${nextFiling.periodLabel}`,
+        description: `${formatCountdown(nextDays)} · net payable ${formatLakhs(nextFiling.amount)}. Approve and pay in one click, then download the challan receipt.`,
+        cta: 'Open copilot',
+        onClick: () => navigate('compliance'),
+        icon: Receipt,
+        tone: 'amber',
+      });
+    }
+    actions.push({
+      title: 'Share a scoped consent',
+      description: 'Choose exactly which documents a bank or NBFC can view, set a 24h / 7d / 30d expiry, and revoke access instantly.',
+      cta: 'Manage consents',
+      onClick: () => navigate('consents'),
+      icon: ShieldCheck,
+      tone: 'emerald',
+    });
+    actions.push({
+      title: 'Export your Verifiable Credit Pack',
+      description: 'Hash-sealed JSON or a printable PDF view with document fingerprints, ratios, score and audit trail for lender submission.',
+      cta: 'Export pack',
+      onClick: openExport,
+      icon: Download,
+      tone: 'navy',
+    });
+  }
+
+  const kpis: Array<{
+    label: string;
+    value: string;
+    footer: string;
+    icon: ComponentType<{ className?: string }>;
+    iconClass: string;
+    page: PageId;
+  }> = [
+    {
+      label: 'Annual bank credits',
+      value: formatLakhs(metrics.annualBankCredits),
+      footer: `vs GSTR-3B ${formatLakhs(metrics.gstTurnover)} · ${formatPct(metrics.gstBankVariancePct)} variance`,
+      icon: Landmark,
+      iconClass: 'bg-emerald-50 text-emerald-700',
+      page: 'reconciler',
+    },
+    {
+      label: 'Monthly average balance',
+      value: formatLakhs(fin.mab),
+      footer:
+        metrics.mabCoverage >= 90
+          ? 'No debt service · fully liquid'
+          : `${formatRatioPlain(metrics.mabCoverage)} of monthly debt service (${formatLakhs(metrics.monthlyDebtService)})`,
+      icon: PiggyBank,
+      iconClass: 'bg-sky-50 text-sky-700',
+      page: 'reconciler',
+    },
+    {
+      label: 'Cheque bounce / EMI discipline',
+      value: `${metrics.disciplineScore}/100`,
+      footer: `${fin.chequeBounces} cheque bounce${fin.chequeBounces === 1 ? '' : 's'} · ${fin.emiDelays} EMI delay${fin.emiDelays === 1 ? '' : 's'} in 12M`,
+      icon: ShieldCheck,
+      iconClass: metrics.disciplineScore >= 90 ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700',
+      page: 'reconciler',
+    },
+    {
+      label: 'Next compliance deadline',
+      value: nextFiling && nextDays !== null ? formatCountdown(nextDays) : 'All clear',
+      footer: nextFiling
+        ? `${nextFiling.type} · ${nextFiling.periodLabel} · ${formatLakhs(nextFiling.amount)}`
+        : 'No pending statutory filings',
+      icon: CalendarDays,
+      iconClass:
+        nextDays !== null && nextDays < 0
+          ? 'bg-red-50 text-red-700'
+          : nextDays !== null && nextDays <= 7
+            ? 'bg-amber-50 text-amber-700'
+            : 'bg-navy-50 text-navy-800',
+      page: 'compliance',
+    },
+  ];
+
+  return (
+    <div className="space-y-5">
+      {/* Hero */}
+      <section className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-navy-950 via-navy-900 to-[#173B66] p-5 text-white shadow-lift sm:p-7">
+        <div className="hero-grid pointer-events-none absolute inset-0 opacity-70" aria-hidden="true" />
+        <div className="pointer-events-none absolute -right-24 -top-28 h-80 w-80 rounded-full bg-emerald-400/10 blur-3xl" aria-hidden="true" />
+        <div className="pointer-events-none absolute -bottom-32 left-1/3 h-72 w-72 rounded-full bg-sky-400/10 blur-3xl" aria-hidden="true" />
+
+        <div className="relative z-10 grid gap-6 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
+          <div className="min-w-0">
+            <p className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.06] px-3 py-1 text-[10px] font-extrabold uppercase tracking-[0.12em] text-emerald-200">
+              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+              Credit command center · {getFinancialYearLabel(now)}
+            </p>
+            <h2 className="mt-3.5 text-2xl font-extrabold tracking-tight text-white sm:text-[30px] sm:leading-tight">
+              {getGreeting(now)}, {profile.shortName}
+            </h2>
+            <p className="mt-2 max-w-2xl text-[13px] leading-relaxed text-navy-100/90 sm:text-sm">
+              Live underwriting view for <strong className="font-bold text-white">{profile.legalName}</strong> · {profile.segment} ·{' '}
+              {profile.city}, {profile.state}.
+            </p>
+            <div className="mt-3.5 flex flex-wrap items-center gap-2">
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10.5px] font-extrabold',
+                  score.total >= 75
+                    ? 'bg-emerald-400/15 text-emerald-200 ring-1 ring-inset ring-emerald-400/25'
+                    : 'bg-amber-400/15 text-amber-200 ring-1 ring-inset ring-amber-400/25',
+                )}
+              >
+                <span className={cn('h-1.5 w-1.5 rounded-full', score.total >= 75 ? 'bg-emerald-400' : 'bg-amber-400')} />
+                {profile.badgeLabel}
+              </span>
+              <span className="rounded-full border border-white/10 bg-white/[0.05] px-2.5 py-1 font-mono text-[10.5px] text-navy-200">
+                GSTIN {profile.gstin}
+              </span>
+              <span className="rounded-full border border-white/10 bg-white/[0.05] px-2.5 py-1 text-[10.5px] font-semibold text-navy-200">
+                {profile.entityType}
+              </span>
+            </div>
+            <div className="mt-5 flex flex-wrap gap-2.5">
+              <Button variant="emerald" onClick={() => navigate('credit')}>
+                <Sparkles className="h-4 w-4" aria-hidden="true" />
+                Ask AI Credit Analyst
+              </Button>
+              <Button variant="outline-light" onClick={openExport}>
+                <Download className="h-4 w-4" aria-hidden="true" />
+                Export Verifiable Credit Pack
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex flex-col items-center justify-center gap-2 lg:px-4">
+            <ScoreGauge score={score.total} band={score.band} onDark size={176} caption="Readiness" />
+            <p className="text-[11px] font-semibold text-navy-200">
+              Grade <span className="font-extrabold text-white">{score.grade}</span> · recalculated live from your vault
+            </p>
+          </div>
+        </div>
+
+        <div className="relative z-10 mt-6 grid grid-cols-2 gap-x-4 gap-y-4 border-t border-white/10 pt-5 lg:grid-cols-4">
+          <div>
+            <p className="text-[10px] font-extrabold uppercase tracking-[0.11em] text-navy-300">Indicative credit exposure</p>
+            <p className="mt-1 text-[22px] font-extrabold tracking-tight text-white">{formatLakhs(exposure.total)}</p>
+            <p className="mt-0.5 text-[11px] font-medium text-navy-200">Across working capital, term &amp; invoice facilities</p>
+          </div>
+          <div>
+            <p className="text-[10px] font-extrabold uppercase tracking-[0.11em] text-navy-300">GST vs bank variance</p>
+            <p className={cn('mt-1 text-[22px] font-extrabold tracking-tight', metrics.gstBankVarianceFlag ? 'text-amber-300' : 'text-white')}>
+              {formatPct(metrics.gstBankVariancePct)}
+            </p>
+            <p className="mt-0.5 text-[11px] font-medium text-navy-200">
+              {metrics.gstBankVarianceFlag ? 'Above the 12% lender threshold' : 'Within the 12% lender threshold'}
+            </p>
+          </div>
+          <div>
+            <p className="text-[10px] font-extrabold uppercase tracking-[0.11em] text-navy-300">Debt service coverage</p>
+            <p className="mt-1 text-[22px] font-extrabold tracking-tight text-white">
+              {metrics.dscr >= 90 ? 'Nil debt' : `${formatRatioPlain(metrics.dscr)}`}
+            </p>
+            <p className="mt-0.5 text-[11px] font-medium text-navy-200">EBITDA {formatLakhs(metrics.ebitda)} vs 1.50× comfort</p>
+          </div>
+          <div>
+            <p className="text-[10px] font-extrabold uppercase tracking-[0.11em] text-navy-300">Active consents</p>
+            <p className="mt-1 text-[22px] font-extrabold tracking-tight text-white">
+              {activeConsents.length}
+              <span className="text-sm font-semibold text-navy-200"> of {profile.consents.length}</span>
+            </p>
+            <p className="mt-0.5 text-[11px] font-medium text-navy-200">Time-bound, revocable, audit-logged</p>
+          </div>
+        </div>
+      </section>
+
+      {/* KPI cards */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        {kpis.map((kpi) => {
+          const Icon = kpi.icon;
+          return (
+            <button
+              key={kpi.label}
+              type="button"
+              onClick={() => navigate(kpi.page)}
+              className="card group flex flex-col p-5 text-left transition duration-200 hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-lift"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <p className="label">{kpi.label}</p>
+                <span className={cn('flex h-9 w-9 shrink-0 items-center justify-center rounded-xl', kpi.iconClass)}>
+                  <Icon className="h-[18px] w-[18px]" aria-hidden="true" />
+                </span>
+              </div>
+              <p className="mt-2.5 text-[24px] font-extrabold leading-tight tracking-tight text-navy-950">{kpi.value}</p>
+              <p className="mt-1.5 flex-1 text-[11.5px] font-medium leading-relaxed text-slate-500">{kpi.footer}</p>
+              <span className="mt-3 inline-flex items-center gap-1 text-[11.5px] font-bold text-navy-700 transition group-hover:gap-1.5">
+                View details
+                <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Insight banner */}
+      {topFlag ? (
+        <div className="flex flex-col gap-3 rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+          <div className="flex items-start gap-3">
+            <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700">
+              <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <div>
+              <p className="text-[13px] font-extrabold text-navy-950">
+                {redFlags.length} red flag{redFlags.length === 1 ? '' : 's'} to clear before applying — top issue: {topFlag.title}
+              </p>
+              <p className="mt-0.5 text-[12px] leading-relaxed text-slate-600">
+                {topFlag.impact}. Fixing this first improves both the readiness score and lender approval odds.
+              </p>
+            </div>
+          </div>
+          <Button variant="secondary" size="sm" onClick={() => navigate(pageForFlag(topFlag))} className="shrink-0">
+            {topFlag.area === 'documents' ? 'Open locker' : topFlag.area === 'compliance' ? 'Open copilot' : topFlag.area === 'gst' ? 'Reconcile now' : 'Open shield'}
+            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </Button>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-3 rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+          <div className="flex items-start gap-3">
+            <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700">
+              <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <div>
+              <p className="text-[13px] font-extrabold text-navy-950">
+                Bank-ready profile — no material underwriting red flags.
+              </p>
+              <p className="mt-0.5 text-[12px] leading-relaxed text-slate-600">
+                Best available match: <strong className="font-bold text-navy-950">{topOffer.lenderName} — {topOffer.productName}</strong> at ~{topOffer.approvalProbability}% estimated approval odds, up to {formatLakhs(topOffer.maxLimit)}.
+              </p>
+            </div>
+          </div>
+          <Button variant="secondary" size="sm" onClick={() => navigate('credit')} className="shrink-0">
+            Review matched offers
+            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </Button>
+        </div>
+      )}
+
+      {/* Chart + priority actions */}
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+        <section className="card flex flex-col p-5 xl:col-span-8 sm:p-6">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-[15px] font-extrabold tracking-tight text-navy-950">Cashflow vs GST vs book revenue</h3>
+              <p className="mt-0.5 text-[12px] font-medium text-slate-500">
+                Trailing 12 months · ₹ Lakhs · bank credits from linked accounts (sandbox AA)
+              </p>
+            </div>
+            <Badge tone={metrics.gstBankVarianceFlag ? 'amber' : 'emerald'} dot>
+              {metrics.gstBankVarianceFlag ? `Variance ${formatPct(metrics.gstBankVariancePct)} · review` : `Variance ${formatPct(metrics.gstBankVariancePct)} · healthy`}
+            </Badge>
+          </div>
+          <div className="mt-4 flex-1 pt-4">
+            <CashflowChart financials={fin} now={now} height={286} />
+          </div>
+          <div className="mt-4 flex flex-col gap-2 border-t border-slate-100 pt-4 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-[11.5px] leading-relaxed text-slate-500">
+              GSTR-1 declared {formatLakhs(metrics.gstr1Turnover)} vs GSTR-3B {formatLakhs(metrics.gstTurnover)} — gap {formatPct(metrics.gstr1Vs3bPct)}.
+            </p>
+            <button
+              type="button"
+              onClick={() => navigate('reconciler')}
+              className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-bold text-navy-800 transition hover:gap-2 hover:text-navy-950"
+            >
+              Open AA Reconciler
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </section>
+
+        <section className="card flex flex-col p-5 xl:col-span-4 sm:p-6">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-[15px] font-extrabold tracking-tight text-navy-950">Priority actions</h3>
+              <p className="mt-0.5 text-[12px] font-medium text-slate-500">
+                {redFlags.length > 0 ? 'Fix these before approaching a lender' : 'Keep your credit file application-ready'}
+              </p>
+            </div>
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-navy-50 text-navy-800">
+              <Sparkles className="h-[18px] w-[18px]" aria-hidden="true" />
+            </span>
+          </div>
+
+          <div className="mt-4 flex-1 space-y-2.5">
+            {actions.map((action) => {
+              const Icon = action.icon;
+              const toneClasses: Record<ActionItem['tone'], string> = {
+                emerald: 'bg-emerald-50 text-emerald-700',
+                amber: 'bg-amber-50 text-amber-700',
+                navy: 'bg-navy-50 text-navy-800',
+                red: 'bg-red-50 text-red-700',
+              };
+              return (
+                <button
+                  key={action.title}
+                  type="button"
+                  onClick={action.onClick}
+                  className="group flex w-full items-start gap-3 rounded-xl border border-slate-200/80 bg-white px-3 py-3 text-left transition hover:border-navy-200 hover:bg-slate-50/60"
+                >
+                  <span className={cn('mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg', toneClasses[action.tone])}>
+                    <Icon className="h-4 w-4" aria-hidden="true" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[12.5px] font-extrabold leading-snug text-navy-950">{action.title}</span>
+                    <span className="mt-1 line-clamp-2 block text-[11.5px] leading-relaxed text-slate-500">{action.description}</span>
+                    <span className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-bold text-navy-700">
+                      {action.cta}
+                      <ArrowRight className="h-3 w-3 transition group-hover:translate-x-0.5" aria-hidden="true" />
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {topOffer && (
+            <div className="mt-4 rounded-2xl border border-navy-100 bg-navy-50/50 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[10px] font-extrabold uppercase tracking-[0.11em] text-navy-600">Best lender match</p>
+                <Badge tone="emerald">{topOffer.matchLabel}</Badge>
+              </div>
+              <div className="mt-2 flex items-center gap-2.5">
+                <span
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[10px] font-extrabold"
+                  style={{ backgroundColor: getLender(topOffer.lenderId).bg, color: getLender(topOffer.lenderId).color }}
+                >
+                  {topOffer.lenderShort}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-[12.5px] font-extrabold text-navy-950">{topOffer.lenderName}</p>
+                  <p className="truncate text-[11px] font-medium text-slate-500">{topOffer.productName}</p>
+                </div>
+                <div className="shrink-0 text-right">
+                  <p className="text-[15px] font-extrabold text-emerald-700">~{topOffer.approvalProbability}%</p>
+                  <p className="text-[10px] font-semibold text-slate-400">est. odds</p>
+                </div>
+              </div>
+              <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-500">
+                <span>Up to {formatLakhs(topOffer.maxLimit)} · {topOffer.rateMin.toFixed(2)}–{topOffer.rateMax.toFixed(2)}% p.a.</span>
+                <button
+                  type="button"
+                  onClick={() => navigate('credit')}
+                  className="inline-flex items-center gap-1 font-bold text-navy-800 hover:underline"
+                >
+                  Offers
+                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Bottom row */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        {/* Vault health */}
+        <section className="card flex h-full flex-col p-5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-[15px] font-extrabold tracking-tight text-navy-950">Vault health</h3>
+              <p className="mt-0.5 text-[12px] font-medium text-slate-500">SHA-256 verified document locker</p>
+            </div>
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+              <FileText className="h-[18px] w-[18px]" aria-hidden="true" />
+            </span>
+          </div>
+          <div className="mt-4 grid grid-cols-3 gap-2">
+            <div className="rounded-xl bg-emerald-50/70 px-3 py-2.5 text-center">
+              <p className="text-[20px] font-extrabold leading-none text-emerald-700">{verifiedDocs.length}</p>
+              <p className="mt-1 text-[10px] font-bold uppercase tracking-wider text-emerald-800/70">Verified</p>
+            </div>
+            <div className="rounded-xl bg-amber-50/70 px-3 py-2.5 text-center">
+              <p className="text-[20px] font-extrabold leading-none text-amber-700">{reviewDocs.length}</p>
+              <p className="mt-1 text-[10px] font-bold uppercase tracking-wider text-amber-800/70">Review</p>
+            </div>
+            <div className="rounded-xl bg-slate-100 px-3 py-2.5 text-center">
+              <p className="text-[20px] font-extrabold leading-none text-slate-700">{missingDocs.length}</p>
+              <p className="mt-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">Missing</p>
+            </div>
+          </div>
+          <div className="mt-4 flex-1">
+            {missingDocs.length > 0 ? (
+              <>
+                <p className="text-[11.5px] font-bold text-slate-600">Missing from the core lender set</p>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {missingDocs.map((category) => (
+                    <Badge key={category} tone="amber">
+                      {category}
+                    </Badge>
+                  ))}
+                </div>
+                <p className="mt-2.5 text-[11.5px] leading-relaxed text-slate-500">
+                  Fetch missing records from the EntityLocker / GSTN sandbox or upload certified copies to complete the set.
+                </p>
+              </>
+            ) : (
+              <div className="flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50/60 px-3 py-2.5">
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+                <p className="text-[11.5px] leading-relaxed text-emerald-900">
+                  All six core lender documents are present and hash-verified.
+                </p>
+              </div>
+            )}
+          </div>
+          <Button variant="secondary" size="sm" className="mt-4 w-full" onClick={() => navigate('locker')}>
+            Manage documents
+            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </Button>
+        </section>
+
+        {/* Active consents */}
+        <section className="card flex h-full flex-col p-5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-[15px] font-extrabold tracking-tight text-navy-950">Active consents</h3>
+              <p className="mt-0.5 text-[12px] font-medium text-slate-500">Who can see what, right now</p>
+            </div>
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-700">
+              <Lock className="h-[18px] w-[18px]" aria-hidden="true" />
+            </span>
+          </div>
+          <div className="mt-4 flex-1 space-y-2.5">
+            {activeConsents.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/60 px-3.5 py-4 text-center">
+                <p className="text-[12.5px] font-bold text-navy-950">No active consent grants</p>
+                <p className="mt-1 text-[11.5px] leading-relaxed text-slate-500">
+                  Lenders cannot see any documents until you grant scoped, time-bound access.
+                </p>
+              </div>
+            ) : (
+              activeConsents.slice(0, 2).map((consent) => {
+                const lender = getLender(consent.lenderId);
+                return (
+                  <div key={consent.id} className="rounded-xl border border-slate-200/80 bg-white px-3 py-3">
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[9.5px] font-extrabold"
+                        style={{ backgroundColor: lender.bg, color: lender.color }}
+                      >
+                        {lender.short}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-[12.5px] font-extrabold text-navy-950">{lender.name}</p>
+                        <p className="mt-0.5 flex items-center gap-1 text-[10.5px] font-semibold text-slate-500">
+                          <Clock className="h-3 w-3" aria-hidden="true" />
+                          {formatExpiryRemaining(consent.expiresAt, now)}
+                          {consent.readOnly && <span>· Read-only</span>}
+                        </p>
+                      </div>
+                      <Badge tone="emerald" dot>
+                        Active
+                      </Badge>
+                    </div>
+                    <div className="mt-2.5 flex flex-wrap gap-1">
+                      {consent.scopes.slice(0, 3).map((scopeId) => (
+                        <span key={scopeId} className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
+                          {getScope(scopeId).shortLabel}
+                        </span>
+                      ))}
+                      {consent.scopes.length > 3 && (
+                        <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-500">
+                          +{consent.scopes.length - 3}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => previewAsLender(consent.lenderId)}
+                      className="mt-2.5 inline-flex items-center gap-1.5 text-[11.5px] font-bold text-navy-800 hover:underline"
+                    >
+                      Preview lender data room
+                      <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+          <div className="mt-4 flex gap-2">
+            <Button variant="secondary" size="sm" className="flex-1" onClick={() => navigate('consents')}>
+              Manage consents
+            </Button>
+            <Button variant="primary" size="sm" className="flex-1" onClick={() => openConsentComposer()}>
+              Grant consent
+            </Button>
+          </div>
+        </section>
+
+        {/* Compliance calendar */}
+        <section className="card flex h-full flex-col p-5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-[15px] font-extrabold tracking-tight text-navy-950">Compliance calendar</h3>
+              <p className="mt-0.5 text-[12px] font-medium text-slate-500">
+                Net GST payable for {taxSummary.periodLabel}: {formatLakhs(taxSummary.netPayable)}
+              </p>
+            </div>
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-700">
+              <Receipt className="h-[18px] w-[18px]" aria-hidden="true" />
+            </span>
+          </div>
+          <div className="mt-4 flex-1 space-y-2">
+            {unpaidFilings.length === 0 ? (
+              <div className="flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50/60 px-3 py-3">
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+                <p className="text-[12px] leading-relaxed text-emerald-900">All tracked filings and challans are paid.</p>
+              </div>
+            ) : (
+              unpaidFilings.map((filing) => {
+                const days = getDaysUntil(filing.dueDate, now);
+                const overdue = days < 0;
+                const soon = days >= 0 && days <= 7;
+                return (
+                  <div
+                    key={filing.id}
+                    className="flex items-center gap-3 rounded-xl border border-slate-200/80 bg-white px-3 py-2.5"
+                  >
+                    <span
+                      className={cn(
+                        'h-2 w-2 shrink-0 rounded-full',
+                        overdue ? 'bg-red-500' : soon ? 'bg-amber-500' : 'bg-slate-300',
+                      )}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[12px] font-extrabold text-navy-950">
+                        {filing.type} · {filing.periodLabel}
+                      </p>
+                      <p className="mt-0.5 text-[10.5px] font-medium text-slate-500">
+                        Due {formatDate(filing.dueDate)} · {formatLakhs(filing.amount)}
+                      </p>
+                    </div>
+                    <span
+                      className={cn(
+                        'shrink-0 rounded-full px-2 py-0.5 text-[10px] font-extrabold',
+                        overdue
+                          ? 'bg-red-50 text-red-700'
+                          : soon
+                            ? 'bg-amber-50 text-amber-800'
+                            : 'bg-slate-100 text-slate-600',
+                      )}
+                    >
+                      {formatCountdown(days)}
+                    </span>
+                  </div>
+                );
+              })
+            )}
+          </div>
+          <Button variant="secondary" size="sm" className="mt-4 w-full" onClick={() => navigate('compliance')}>
+            Open Compliance Copilot
+            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </Button>
+        </section>
+      </div>
+    </div>
+  );
+}
